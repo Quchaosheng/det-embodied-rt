@@ -106,7 +106,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | 项 | 状态 |
 |---|---|
 | CUDA 12.4+ Green Contexts SM 切片（`sm_partition.hpp`） | 只有 `DET_RT_ENABLE_CUDA=ON` 才编译；本机无 NVIDIA 驱动，**未编译过**，Linux + Orin 上首次构建需核对 CUDA 头文件 |
-| TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；默认构建里只有替身 `SyntheticEngine` |
+| TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；`trt_gpu_allocator.hpp` 同样未编译；默认构建里只有替身 `SyntheticEngine` |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
 | `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
 | 进程级 malloc 拦截（`tools/`） | 只有 Linux 路径，**本机未验证**；macOS 的 dyld 插桩与可执行文件自定义 malloc 两条路都试过，均不通（启动期崩溃 / 调用不绑定），已写进 `build_guard.sh` |
@@ -124,12 +124,14 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/paged_kv_pool.hpp` | 定长块前缀 KV 复用池（LRU 淘汰，零分配） |
 | `include/det_rt/histogram.hpp` | 固定窗口精确分位数 |
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
+| `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
 | `tests/test_core.cpp` | 12 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
+| `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |
 | `tools/malloc_guard_preload.c` | 进程级 malloc 拦截（**仅 Linux**，macOS 上 dyld 插桩实测会崩） |
 | `examples/tensorrt_engine/` | `TensorRtEngine : IEngine` 实现（**未编译**，需 Linux + TRT 10） |
 
