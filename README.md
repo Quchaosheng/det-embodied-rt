@@ -62,6 +62,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 ```
 
 `build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表。
+推送到 GitHub 后 `.github/workflows/ci.yml` 会用同一条 `./build.sh` 在 ubuntu-24.04 + clang 上复跑。
 
 ## 没验证的部分（别当成已完成）
 

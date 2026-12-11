@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 clang（与本机验证用的编译器保持一致）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: 编译 + 跑 10 组不变量测试
+        run: CXX=clang++ ./build.sh
+
+      - name: 打印基准表（Linux 数字，非 Orin）
+        run: ./build/det_rt_bench
+
+      - name: 检查没有残留的占位实现
+        run: |
+          if grep -rn --include='*.hpp' --include='*.cpp' -E '\bTODO\b|\bFIXME\b' .; then
+            echo "发现 TODO/FIXME，提交前必须清掉"
+            exit 1
+          fi
