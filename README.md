@@ -73,6 +73,25 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## 数值等价门禁：换了推理后端之后，"对不对"要能判定
+
+`parity.hpp` 三个指标一起看，缺一个都会漏：
+
+| 指标 | 抓什么 | 漏掉会怎样 |
+|---|---|---|
+| `max_abs` | 单点尖峰 | 偶发的大偏差被平均掉 |
+| `max_rel` | 小值上的失真 | 关节接近零位时误差被绝对值掩盖 |
+| `cosine` | 整体轨迹漂移 | 每点误差都不大，但动作方向已经偏了 |
+
+三态而不是二态：输入有 NaN/Inf 或长度不一致 → `InsufficientEvidence`，
+不能因为"没算出差"就当 Pass。
+
+## 动作块量化：传输带宽最直接的优化
+
+`action_codec.hpp` 用对称量化把 50×14 的 float 动作块压成 int16——**直接省一半带宽**。
+对称的好处是 0 映射到 0（关节零位不产生偏置），代价是取值范围不对称时浪费一点精度。
+误差有硬上界：`scale/2`，测试里验算过。
+
 ## 流水线重叠：首帧延迟和稳态周期是两件事
 
 `pipeline.hpp` 把阶段按资源归类（CPU / GPU / BUS），算出两个不同的数：
@@ -252,6 +271,8 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/engine_cache.hpp` | 推理引擎产物复用判定：模型/形状/版本/架构/精度逐项比对 |
 | `include/det_rt/pipeline.hpp` | 流水线重叠分析：首帧延迟 ≠ 稳态周期，按资源算瓶颈 |
 | `include/det_rt/transfer_model.hpp` | 传输成本模型：最小二乘分离固定开销与每字节成本 |
+| `include/det_rt/parity.hpp` | 数值等价门禁：max-abs / max-rel / 余弦三指标，三态判定 |
+| `include/det_rt/action_codec.hpp` | 动作块对称量化：int16 传输省一半带宽，误差有上界 |
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
@@ -263,7 +284,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 29 组不变量测试 |
+| `tests/test_core.cpp` | 31 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |

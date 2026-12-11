@@ -18,8 +18,10 @@
 #include "det_rt/ab_test.hpp"
 #include "det_rt/admission.hpp"
 #include "det_rt/batching.hpp"
+#include "det_rt/action_codec.hpp"
 #include "det_rt/calibrate.hpp"
 #include "det_rt/engine_cache.hpp"
+#include "det_rt/parity.hpp"
 #include "det_rt/pipeline.hpp"
 #include "det_rt/ring_buffer.hpp"
 #include "det_rt/transfer_model.hpp"
@@ -688,6 +690,97 @@ void test_transfer_model() {
     CHECK(det_rt::predict_transfer_us({}, 1000) == 0.0);
 }
 
+void test_parity_gate() {
+    const std::vector<float> ref = {0.1F, -0.2F, 0.3F, 0.0F, 1.5F};
+    const std::vector<float> same = ref;
+
+    auto r = det_rt::compare_actions(ref, same);
+    CHECK(r.verdict == det_rt::ParityVerdict::Pass);
+    CHECK(r.max_abs_diff == 0.0);
+    CHECK_NEAR(r.cosine, 1.0, 1e-9);
+    CHECK(r.compared == ref.size());
+
+    // 微扰在阈值内 -> Pass
+    std::vector<float> tiny = ref;
+    tiny[0] += 1e-5F;
+    r = det_rt::compare_actions(ref, tiny);
+    CHECK(r.verdict == det_rt::ParityVerdict::Pass);
+
+    // 单点尖峰超阈值 -> Fail，原因指向 max-abs
+    std::vector<float> spike = ref;
+    spike[2] += 0.5F;
+    r = det_rt::compare_actions(ref, spike);
+    CHECK(r.verdict == det_rt::ParityVerdict::Fail);
+    CHECK(std::string(r.reason) == "max-abs-exceeded");
+
+    // 整体反向 -> 余弦判负
+    std::vector<float> flipped(ref.size());
+    for (std::size_t i = 0; i < ref.size(); ++i) flipped[i] = -ref[i];
+    r = det_rt::compare_actions(ref, flipped);
+    CHECK(r.verdict == det_rt::ParityVerdict::Fail);
+    CHECK_NEAR(r.cosine, -1.0, 1e-6);
+
+    // 相对误差超阈值（小值上的失真）
+    std::vector<float> rel = ref;
+    rel[3] = 0.05F;  // 参考值是 0，相对误差不参与；换一个小非零值
+    std::vector<float> ref2 = {0.01F, 1.0F};
+    std::vector<float> cand2 = {0.05F, 1.0F};
+    r = det_rt::compare_actions(ref2, cand2);
+    CHECK(r.verdict == det_rt::ParityVerdict::Fail);
+    CHECK(r.max_rel_diff > 0.02);
+
+    // NaN 与长度不符 -> 证据不足，不能当 Pass
+    std::vector<float> nan_vec = ref;
+    nan_vec[1] = std::nanf("");
+    CHECK(det_rt::compare_actions(ref, nan_vec).verdict == det_rt::ParityVerdict::InsufficientEvidence);
+    std::vector<float> shorter = {0.1F, -0.2F};
+    CHECK(det_rt::compare_actions(ref, shorter).verdict == det_rt::ParityVerdict::InsufficientEvidence);
+    CHECK(det_rt::compare_actions({}, {}).verdict == det_rt::ParityVerdict::InsufficientEvidence);
+}
+
+void test_action_codec() {
+    std::vector<float> actions;
+    for (int i = 0; i < 700; ++i) actions.push_back(0.01F * static_cast<float>(i % 90) - 0.45F);
+
+    const auto p = det_rt::choose_quant_params(actions);
+    CHECK(p.scale > 0.0F);
+    CHECK(p.qmax == 32767);
+
+    std::vector<std::int16_t> q(actions.size());
+    std::vector<float> back(actions.size());
+    CHECK(det_rt::quantize(actions, q, p));
+    det_rt::dequantize(q, back, p);
+
+    // 往返误差必须落在 scale/2 内
+    double worst = 0.0;
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        worst = std::max(worst, std::fabs(static_cast<double>(actions[i]) - static_cast<double>(back[i])));
+    }
+    CHECK(worst <= det_rt::quant_error_bound(p) + 1e-6);
+    CHECK_NEAR(det_rt::measure_roundtrip_error(actions), worst, 1e-6);
+
+    // 带宽：int16 是 float 的一半
+    CHECK(sizeof(std::int16_t) * 2 == sizeof(float));
+
+    // 全零输入：scale=0，编码全 0，不除零
+    const std::vector<float> zeros(10, 0.0F);
+    const auto zp = det_rt::choose_quant_params(zeros);
+    CHECK(zp.scale == 0.0F);
+    std::vector<std::int16_t> zq(10, 99);
+    CHECK(det_rt::quantize(zeros, zq, zp));
+    for (auto v : zq) CHECK(v == 0);
+
+    // NaN 输入必须报错，不能静默写 0
+    std::vector<float> bad = actions;
+    bad[5] = std::nanf("");
+    CHECK(!det_rt::quantize(bad, q, p));
+    CHECK(det_rt::measure_roundtrip_error(bad) > 1e30);  // 返回 inf 表示不可用
+
+    // 尺寸不匹配
+    std::vector<std::int16_t> short_q(3);
+    CHECK(!det_rt::quantize(actions, short_q, p));
+}
+
 void test_arena_alignment() {
     const std::vector<det_rt::TensorLifespan> mixed = {
         {1, 1U << 20, 0, 3, 4096},
@@ -937,6 +1030,8 @@ int main() {
     RUN(test_engine_cache);
     RUN(test_pipeline);
     RUN(test_transfer_model);
+    RUN(test_parity_gate);
+    RUN(test_action_codec);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
     RUN(test_roofline);
