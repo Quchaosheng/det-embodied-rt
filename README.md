@@ -153,6 +153,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/engine.hpp` | 引擎层边界：`ObsFrame` / `ActionChunkOut` / `IEngine` + 无依赖替身 |
 | `include/det_rt/roofline.hpp` | Roofline 定界：算术强度 vs 机器平衡点，判断带宽受限还是算力受限 |
 | `include/det_rt/placement.hpp` | CPU/加速器放置决策：搬运成本 + 启动开销 vs 截止时间 |
+| `include/det_rt/graph_partition.hpp` | 计算图按后端分区（DP + 显存预算修剪），对标 ORT EP / ggml backend sched |
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
@@ -164,13 +165,14 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 15 组不变量测试 |
+| `tests/test_core.cpp` | 17 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
 | `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |
 | `docs/MAC-LIMITS.md` | Mac 上能做什么、不能做什么、最短补齐路径 |
+| `docs/OSS-DESIGNS.md` | 对照成熟开源项目：哪些设计抄了、哪些没抄、为什么 |
 | `tools/malloc_guard_preload.c` | 进程级 malloc 拦截（**仅 Linux**，macOS 上 dyld 插桩实测会崩） |
 | `examples/tensorrt_engine/` | `TensorRtEngine : IEngine` 实现（**未编译**，需 Linux + TRT 10） |
 

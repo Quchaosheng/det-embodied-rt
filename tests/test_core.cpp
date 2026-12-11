@@ -15,6 +15,7 @@
 #include "det_rt/liveness_arena.hpp"
 #include "det_rt/malloc_guard.hpp"
 #include "det_rt/paged_kv_pool.hpp"
+#include "det_rt/graph_partition.hpp"
 #include "det_rt/placement.hpp"
 #include "det_rt/roofline.hpp"
 #include "det_rt/rtc_controller.hpp"
@@ -232,6 +233,89 @@ void test_kv_pool() {
     CHECK(pool.free_blocks() == 0);
     CHECK(pool.acquire(0x200) != det_rt::PagedKvPool::kInvalid);
     CHECK(pool.evictions() >= 1);
+}
+
+void test_graph_partition() {
+    // 4 个算子：前两个只有 CPU 实现，后两个加速器快 10 倍
+    const std::vector<det_rt::OpNode> ops = {
+        {0, false, 100.0, 0.0, 0},        // 不支持加速器
+        {1, false, 100.0, 0.0, 0},
+        {2, true, 100.0, 10.0, 64ULL << 20},
+        {3, true, 100.0, 10.0, 64ULL << 20},
+    };
+    const std::vector<std::uint64_t> edges = {1024, 4ULL << 20, 1024};
+    det_rt::PartitionConfig cfg{};
+    cfg.accel_mem_budget = 1ULL << 30;  // 1 GiB，够
+    cfg.transfer_gbs = 50.0;
+    cfg.launch_overhead_us = 5.0;
+
+    const auto plan = det_rt::partition(ops, edges, cfg);
+    CHECK(plan.valid);
+    CHECK(plan.accel_ops == 2);
+    CHECK(plan.cpu_ops == 2);
+    CHECK(plan.segments.size() == 2);  // CPU 段 + ACCEL 段
+    CHECK(plan.segments[0].backend == det_rt::Backend::Cpu);
+    CHECK(plan.segments[0].ops() == 2);
+    CHECK(plan.segments[1].backend == det_rt::Backend::Accel);
+    CHECK(plan.segments[1].ops() == 2);
+    CHECK(plan.transfers == 1);
+    CHECK(plan.budget_ok);
+    // 400us CPU-only vs 200 + 20 + 1 次 4MiB 传输(约 84us) + 启动 5us
+    CHECK(plan.total_us < 400.0);
+
+    // 显存预算只够一个算子：必须踢回一个
+    auto tight = cfg;
+    tight.accel_mem_budget = 64ULL << 20;
+    const auto trimmed = det_rt::partition(ops, edges, tight);
+    CHECK(trimmed.valid);
+    CHECK(trimmed.accel_ops == 1);
+    CHECK(trimmed.budget_ok);
+
+    // 预算为零字节：全 CPU
+    auto zero = cfg;
+    zero.accel_mem_budget = 1;
+    const auto allcpu = det_rt::partition(ops, edges, zero);
+    CHECK(allcpu.valid);
+    CHECK(allcpu.accel_ops == 0);
+    CHECK(allcpu.segments.size() == 1);
+
+    // 启动开销极高：应该只剩一段加速器（段越少越好）
+    auto costly = cfg;
+    costly.launch_overhead_us = 1000.0;
+    const auto lazy = det_rt::partition(ops, edges, costly);
+    CHECK(lazy.valid);
+    CHECK(lazy.segments.size() <= 2);
+
+    // 边数不匹配必须判无效，而不是硬算
+    CHECK(!det_rt::partition(ops, {1024}, cfg).valid);
+    CHECK(det_rt::partition({}, {}, cfg).valid);
+}
+
+void test_kv_cow() {
+    det_rt::PagedKvPool pool(8, 16, 64);
+    const std::uint32_t base = pool.acquire(0x1234);
+    CHECK(base != det_rt::PagedKvPool::kInvalid);
+    for (std::size_t i = 0; i < pool.block_bytes(); ++i) pool.block_data(base)[i] = 0xAB;
+
+    CHECK(pool.share(base));  // 两条序列共享同一个前缀块
+    CHECK(pool.refcount(base) == 2);
+    CHECK(pool.shares() == 1);
+
+    // 独占时写不用复制
+    const std::uint32_t solo = pool.acquire(0x9999);
+    CHECK(pool.ensure_writable(solo) == solo);
+    CHECK(pool.copies() == 0);
+
+    // 共享时写必须先复制，且内容一致
+    const std::uint32_t fresh = pool.ensure_writable(base);
+    CHECK(fresh != det_rt::PagedKvPool::kInvalid);
+    CHECK(fresh != base);
+    CHECK(pool.copies() == 1);
+    CHECK(pool.refcount(base) == 1);
+    CHECK(pool.refcount(fresh) == 1);
+    for (std::size_t i = 0; i < pool.block_bytes(); ++i) {
+        CHECK(pool.block_data(fresh)[i] == 0xAB);
+    }
 }
 
 void test_arena_alignment() {
@@ -468,6 +552,8 @@ int main() {
     RUN(test_jerk_limiter);
     RUN(test_rtc_controller);
     RUN(test_kv_pool);
+    RUN(test_kv_cow);
+    RUN(test_graph_partition);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
     RUN(test_roofline);

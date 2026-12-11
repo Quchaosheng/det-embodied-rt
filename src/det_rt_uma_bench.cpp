@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "det_rt/graph_partition.hpp"
 #include "det_rt/histogram.hpp"
 #include "det_rt/roofline.hpp"
 
@@ -216,7 +217,45 @@ int main(int argc, char** argv) {
                     static_cast<double>(op.bytes) / (1024.0 * 1024.0), op.seconds * 1e3);
     }
 
-    // ---- 5) 结论 ----
+    // ---- 5) 用实测带宽当传输成本，跑一次计算图分区 ----
+    std::printf("\n[图分区] 把实测饱和带宽当成段间搬运成本\n");
+    {
+        // 7 个算子的玩具图：VLM 前缀(算力密集) → 投影 → 动作头(带宽密集)
+        const std::vector<det_rt::OpNode> ops = {
+            {0, true, 120.0, 12.0, 256ULL << 20},   // 视觉塔：GPU 快 10x
+            {1, true, 90.0, 9.0, 256ULL << 20},
+            {2, false, 15.0, 0.0, 0},               // 只有 CPU 实现
+            {3, true, 60.0, 25.0, 64ULL << 20},     // 带宽受限，GPU 优势小
+            {4, true, 60.0, 24.0, 64ULL << 20},
+            {5, true, 60.0, 23.0, 64ULL << 20},
+            {6, false, 8.0, 0.0, 0},
+        };
+        const std::vector<std::uint64_t> edges = {2ULL << 20, 1ULL << 20, 8ULL << 20,
+                                                  1ULL << 20, 1ULL << 20, 1ULL << 20};
+        det_rt::PartitionConfig cfg{};
+        cfg.transfer_gbs = saturated_gbs > 0.0 ? saturated_gbs : 50.0;
+        cfg.launch_overhead_us = 5.0;
+        cfg.accel_mem_budget = 1ULL << 30;
+        const auto plan = det_rt::partition(ops, edges, cfg);
+        if (plan.valid) {
+            std::printf("  传输带宽取 %.1f GB/s，段数=%zu，加速器算子=%zu，CPU 算子=%zu\n",
+                        cfg.transfer_gbs, plan.segments.size(), plan.accel_ops, plan.cpu_ops);
+            for (const auto& seg : plan.segments) {
+                std::printf("    段 [%zu..%zu] %-5s  %zu 个算子  %.1f us\n", seg.begin, seg.end,
+                            det_rt::backend_name(seg.backend), seg.ops(), seg.time_us);
+            }
+            std::printf("  估计总耗时 %.1f us（全 CPU 基准 %.1f us）\n", plan.total_us,
+                        [&] {
+                            double t = 0.0;
+                            for (const auto& o : ops) t += o.cpu_us;
+                            return t;
+                        }());
+        } else {
+            std::printf("  分区无解（检查边数与算子数是否匹配）\n");
+        }
+    }
+
+    // ---- 6) 结论 ----
     const double work_ratio = idle.work_p50_us > 0.0 ? loaded.work_p50_us / idle.work_p50_us : 0.0;
     if (idle.work_p50_us > kPeriodS * 1e6) {
         std::printf("\n[警告] 控制线程单拍工作量 %.1f us 已超过 1kHz 周期，节拍本身撑不住；\n"

@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace det_rt {
@@ -72,6 +73,48 @@ public:
         return true;
     }
 
+    // 共享一个已存在的块（前缀复用）：refcount++，不搬数据。
+    bool share(std::uint32_t block) noexcept {
+        if (block >= blocks_ || ref_[block] == 0) return false;
+        ++ref_[block];
+        if (state_[block] == State::Cached) {
+            state_[block] = State::InUse;
+            --cached_count_;
+        }
+        stamp_[block] = ++clock_;
+        ++shares_;
+        return true;
+    }
+
+    // 写前检查（copy-on-write）：独占就原样返回；
+    // 被多个引用共享时分配新块、拷内容、旧块引用减一，返回新块给调用方写。
+    // 参照 vLLM PagedAttention 的 block manager：共享前缀只读，谁要写谁先复制。
+    std::uint32_t ensure_writable(std::uint32_t block) noexcept {
+        if (block >= blocks_ || ref_[block] == 0) return kInvalid;
+        if (ref_[block] == 1) return block;
+
+        std::uint32_t fresh = take_free();
+        if (fresh == kInvalid) fresh = evict_lru();
+        if (fresh == kInvalid) {
+            ++oom_;
+            return kInvalid;
+        }
+        std::memcpy(storage_.data() + static_cast<std::size_t>(fresh) * bytes_per_block_,
+                    storage_.data() + static_cast<std::size_t>(block) * bytes_per_block_, bytes_per_block_);
+        key_[fresh] = key_[block];
+        has_key_[fresh] = true;
+        ref_[fresh] = 1;
+        state_[fresh] = State::InUse;
+        stamp_[fresh] = ++clock_;
+
+        if (--ref_[block] == 0) {
+            state_[block] = State::Cached;
+            ++cached_count_;
+        }
+        ++copies_;
+        return fresh;
+    }
+
     std::uint8_t* block_data(std::uint32_t block) noexcept {
         return block < blocks_ ? storage_.data() + static_cast<std::size_t>(block) * bytes_per_block_ : nullptr;
     }
@@ -85,6 +128,8 @@ public:
     std::uint64_t misses() const noexcept { return misses_; }
     std::uint64_t evictions() const noexcept { return evictions_; }
     std::uint64_t oom() const noexcept { return oom_; }
+    std::uint64_t shares() const noexcept { return shares_; }
+    std::uint64_t copies() const noexcept { return copies_; }
 
 private:
     enum class State : std::uint8_t { Free, Cached, InUse };
@@ -132,6 +177,8 @@ private:
     std::uint64_t misses_{0};
     std::uint64_t evictions_{0};
     std::uint64_t oom_{0};
+    std::uint64_t shares_{0};
+    std::uint64_t copies_{0};
 };
 
 }  // namespace det_rt
