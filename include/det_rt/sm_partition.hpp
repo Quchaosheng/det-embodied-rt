@@ -25,34 +25,36 @@ public:
     explicit SmPartitionManager(SmSplitConfig cfg) : cfg_(cfg) {
         if (!cfg_.valid()) throw std::invalid_argument("SmPartitionManager: empty SM split");
 #if defined(DET_RT_HAS_CUDA)
-        if (cuInit(0) != CUDA_SUCCESS) throw std::runtime_error("cuInit failed");
+        // 任一 CUDA 调用失败都退化成纯配置模式，不抛异常：
+        // 板子上 CUDA < 12.4 时应该继续跑其余路径，而不是整个进程起不来。
+        if (cuInit(0) != CUDA_SUCCESS) { degraded_ = true; return; }
         CUdevice dev{};
-        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) throw std::runtime_error("cuDeviceGet failed");
+        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS) { degraded_ = true; return; }
 
         CUdevResource all{};
-        if (cuDeviceGetDevResource(dev, &all, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS) {
-            throw std::runtime_error("cuDeviceGetDevResource failed");
-        }
+        if (cuDeviceGetDevResource(dev, &all, CU_DEV_RESOURCE_TYPE_SM) != CUDA_SUCCESS) { degraded_ = true; return; }
         unsigned int groups = 1;
-        if (cuDevSmResourceSplitByCount(&urgent_res_, &groups, &all, &background_res_, 0U,
-                                        cfg_.urgent_sms) != CUDA_SUCCESS) {
-            throw std::runtime_error("cuDevSmResourceSplitByCount failed");
-        }
+        if (cuDevSmResourceSplitByCount(&urgent_res_, &groups, &all, &background_res_, 0U, cfg_.urgent_sms) !=
+            CUDA_SUCCESS) { degraded_ = true; return; }
 
         CUdevResourceDesc urgent_desc{};
         CUdevResourceDesc background_desc{};
         if (cuDevResourceGenerateDesc(&urgent_desc, &urgent_res_, 1) != CUDA_SUCCESS ||
             cuDevResourceGenerateDesc(&background_desc, &background_res_, 1) != CUDA_SUCCESS) {
-            throw std::runtime_error("cuDevResourceGenerateDesc failed");
+            degraded_ = true;
+            return;
         }
         if (cuGreenCtxCreate(&urgent_ctx_, urgent_desc, dev, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS ||
             cuGreenCtxCreate(&background_ctx_, background_desc, dev, CU_GREEN_CTX_DEFAULT_STREAM) != CUDA_SUCCESS) {
-            throw std::runtime_error("cuGreenCtxCreate failed");
+            degraded_ = true;
+            return;
         }
         if (cuGreenCtxStreamCreate(&urgent_stream_, urgent_ctx_, CU_STREAM_NON_BLOCKING, -1) != CUDA_SUCCESS ||
             cuGreenCtxStreamCreate(&background_stream_, background_ctx_, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
-            throw std::runtime_error("cuGreenCtxStreamCreate failed");
+            degraded_ = true;
+            return;
         }
+        active_ = true;
 #endif
     }
 
@@ -70,6 +72,22 @@ public:
     CUstream background_stream() const noexcept { return background_stream_; }
 #endif
 
+    // 硬件切片是否真的生效；false = 退化成纯配置，调用方应回退到 cgroup / SCHED_FIFO
+    bool active() const noexcept {
+#if defined(DET_RT_HAS_CUDA)
+        return active_;
+#else
+        return false;
+#endif
+    }
+    bool degraded() const noexcept {
+#if defined(DET_RT_HAS_CUDA)
+        return degraded_;
+#else
+        return false;
+#endif
+    }
+
     std::uint32_t urgent_sm_count() const noexcept { return cfg_.urgent_sms; }
     std::uint32_t background_sm_count() const noexcept { return cfg_.background_sms; }
 
@@ -82,6 +100,8 @@ private:
     CUgreenCtx background_ctx_{nullptr};
     CUstream urgent_stream_{nullptr};
     CUstream background_stream_{nullptr};
+    bool active_{false};
+    bool degraded_{false};
 #endif
 };
 

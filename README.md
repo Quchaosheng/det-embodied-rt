@@ -132,6 +132,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
 | `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |
+| `docs/MAC-LIMITS.md` | Mac 上能做什么、不能做什么、最短补齐路径 |
 | `tools/malloc_guard_preload.c` | 进程级 malloc 拦截（**仅 Linux**，macOS 上 dyld 插桩实测会崩） |
 | `examples/tensorrt_engine/` | `TensorRtEngine : IEngine` 实现（**未编译**，需 Linux + TRT 10） |
 

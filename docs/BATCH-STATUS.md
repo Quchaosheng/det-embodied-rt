@@ -13,8 +13,9 @@
 
 ## 为什么停在这
 
-不是因为"单轮输出上限"，而是因为**这台机器验不了**：没有 NVIDIA 驱动（TRT / Green Contexts）、
+不是因为"单轮输出上限"，而是因为**这台 Mac 验不了**：没有 NVIDIA 驱动（TRT / Green Contexts）、
 没有 Linux 内核头（eBPF / PMU）、没有 rustc（Rust 控制面）、没有 Orin 板（真机数字）。
+逐项对照见 [MAC-LIMITS.md](MAC-LIMITS.md)。
 
 已经写出来的东西分三类，README 和文件头都标了：
 

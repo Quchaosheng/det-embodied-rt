@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <array>
+#include <stdexcept>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -293,6 +294,21 @@ void test_jerk_feedforward() {
     CHECK(lag_ff < 0.02);             // 斜坡上稳态滞后应接近 0
 }
 
+void test_sm_partition_degrade() {
+    det_rt::SmPartitionManager mgr({4, 12});
+    CHECK(mgr.urgent_sm_count() == 4);
+    CHECK(mgr.background_sm_count() == 12);
+    CHECK(!mgr.active());     // 无 CUDA 头时永远不 active
+    CHECK(!mgr.degraded());   // 也没降级：就是纯配置
+    bool threw = false;
+    try {
+        det_rt::SmPartitionManager bad({0, 12});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);  // 空切分是调用方的错，必须立刻报
+}
+
 void test_safety_fsm() {
     det_rt::SafetySupervisor sup;
     det_rt::SafetyInputs in{};
@@ -384,6 +400,7 @@ int main() {
     RUN(test_kv_pool);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
+    RUN(test_sm_partition_degrade);
     RUN(test_safety_fsm);
     RUN(test_histogram);
     RUN(test_zero_alloc_steady_state);
