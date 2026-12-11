@@ -16,6 +16,9 @@
 #include "det_rt/malloc_guard.hpp"
 #include "det_rt/paged_kv_pool.hpp"
 #include "det_rt/ab_test.hpp"
+#include "det_rt/admission.hpp"
+#include "det_rt/batching.hpp"
+#include "det_rt/calibrate.hpp"
 #include "det_rt/graph_partition.hpp"
 #include "det_rt/latency_budget.hpp"
 #include "det_rt/replay_verify.hpp"
@@ -437,6 +440,103 @@ void test_ab_test() {
     CHECK(!det_rt::ab_test({1}, {2}).valid);
 }
 
+void test_admission() {
+    det_rt::ModeSamples s;
+    s.full_ns.assign(100, 1000);
+    s.full_ns[99] = 5000;  // P99 = 5000
+    s.reduced_ns.assign(100, 300);
+
+    det_rt::AdmissionInput in{};
+    in.safety = 1.0;
+    in.queue_depth = 1;
+
+    in.remaining_ns = 6000;  // 够满配
+    auto d = det_rt::admit(s, in);
+    CHECK(d.action == det_rt::AdmissionAction::RunFull);
+    CHECK(d.predicted_full_ns == 5000);
+
+    in.remaining_ns = 4000;  // 满配赶不上，降级能赶上
+    d = det_rt::admit(s, in);
+    CHECK(d.action == det_rt::AdmissionAction::RunReduced);
+    CHECK(std::string(d.reason) == "fits-reduced");
+
+    in.remaining_ns = 100;  // 都不行
+    d = det_rt::admit(s, in);
+    CHECK(d.action == det_rt::AdmissionAction::Reject);
+
+    // 队列深度放大预测：深度 3 时满配要 15000
+    in.remaining_ns = 6000;
+    in.queue_depth = 3;
+    d = det_rt::admit(s, in);
+    CHECK(d.action != det_rt::AdmissionAction::RunFull);
+    CHECK(d.predicted_full_ns == 15000);
+
+    // 安全系数生效
+    in.queue_depth = 1;
+    in.safety = 1.5;
+    in.remaining_ns = 6000;  // 5000*1.5 = 7500 > 6000
+    d = det_rt::admit(s, in);
+    CHECK(d.action != det_rt::AdmissionAction::RunFull);
+
+    // 空样本必须 Reject，不猜
+    det_rt::ModeSamples empty;
+    CHECK(det_rt::admit(empty, in).action == det_rt::AdmissionAction::Reject);
+}
+
+void test_batching() {
+    // FIFO 按到达顺序，会把长任务排在急任务前面，导致 miss
+    std::vector<det_rt::BatchRequest> reqs = {
+        {0, 0, 500, 100},  // 长但宽松
+        {1, 0, 50, 10},    // 短但很急
+    };
+    const auto fifo = det_rt::schedule_batches(reqs, 1, 0, det_rt::BatchPolicy::Fifo);
+    CHECK(fifo.valid);
+    CHECK(fifo.batches.size() == 2);
+    CHECK(fifo.missed == 1);  // 急的那个被拖过了截止时间
+
+    const auto edf = det_rt::schedule_batches(reqs, 1, 0, det_rt::BatchPolicy::Edf);
+    CHECK(edf.valid);
+    CHECK(edf.batches.size() == 2);
+    CHECK(edf.missed == 0);  // EDF 先跑急的
+    CHECK(edf.batches[0].ids[0] == 1);  // 第一个 batch 是急任务
+
+    // 批内并行：4 个请求塞进一个 batch，耗时 = 开销 + 最慢那个
+    std::vector<det_rt::BatchRequest> four = {
+        {0, 0, 1000, 10}, {1, 0, 1000, 20}, {2, 0, 1000, 30}, {3, 0, 1000, 40},
+    };
+    const auto batched = det_rt::schedule_batches(four, 4, 5, det_rt::BatchPolicy::Fifo);
+    CHECK(batched.batches.size() == 1);
+    CHECK(batched.batches[0].ids.size() == 4);
+    CHECK(batched.batches[0].finish_ns == 5 + 40);
+    CHECK(batched.missed == 0);
+
+    // 空输入合法
+    CHECK(det_rt::schedule_batches({}, 4, 5, det_rt::BatchPolicy::Fifo).valid);
+    // max_batch=0 非法
+    CHECK(!det_rt::schedule_batches(four, 0, 5, det_rt::BatchPolicy::Fifo).valid);
+}
+
+void test_calibrate() {
+    const std::vector<det_rt::Measurement> points = {
+        {1000000000ULL, 0, 0.01},        // 1e9 B / 10ms = 100 GB/s
+        {0, 1000000000000ULL, 1.0},      // 1e12 FLOP / 1s = 1000 GFLOP/s
+        {500000000ULL, 5000000000ULL, 0.02},  // 25 GB/s + 250 GFLOP/s
+    };
+    const auto c = det_rt::calibrate(points);
+    CHECK(c.valid);
+    CHECK_NEAR(c.peak_gbs, 100.0, 0.5);
+    CHECK_NEAR(c.peak_gflops, 1000.0, 0.5);
+    CHECK_NEAR(c.balance, 10.0, 0.1);
+    CHECK(c.samples == 3);
+    CHECK(c.lower_bound);  // 永远是下界，不是真峰值
+    CHECK(c.bandwidth_limited >= 1);
+
+    // 空输入 / 全零输入都不编数字
+    CHECK(!det_rt::calibrate({}).valid);
+    CHECK(!det_rt::calibrate({{0, 0, 1.0}}).valid);
+    CHECK(!det_rt::calibrate({{100, 100, 0.0}}).valid);
+}
+
 void test_arena_alignment() {
     const std::vector<det_rt::TensorLifespan> mixed = {
         {1, 1U << 20, 0, 3, 4096},
@@ -663,6 +763,7 @@ void test_zero_alloc_steady_state() {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // 崩溃时也不丢已打印的进度
     std::printf("det-embodied-rt core tests (C++20, no CUDA required)\n");
     RUN(test_arena);
     RUN(test_bump_allocator);
@@ -677,6 +778,9 @@ int main() {
     RUN(test_replay_verify);
     RUN(test_latency_budget);
     RUN(test_ab_test);
+    RUN(test_admission);
+    RUN(test_batching);
+    RUN(test_calibrate);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
     RUN(test_roofline);

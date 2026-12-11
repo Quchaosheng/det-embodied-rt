@@ -73,6 +73,30 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## 准入控制：在超时之前降级
+
+`admission.hpp` 用历史分布预测"这次会不会赶不上"：P99 × 安全系数 × 队列深度，
+够满配就满配，不够就降级（少步去噪 / 降分辨率），再不够就拒绝。
+**故意保守**——1kHz 控制环上，多降级一次只是精度差一点，炸一次是动作块断层。
+
+## 连续批处理：批内并行、批间串行
+
+`batching.hpp` 按 TensorRT-LLM / vLLM 的 in-flight batching 结构实现：每轮把"当前已到达"
+的请求拼一批一起跑，跑完立刻开下一轮，不等凑满。代价模型是 `开销 + 批内最慢那个`。
+
+实测（`test_batching`，2 个请求、`max_batch=1`）：
+
+| 策略 | 顺序 | miss |
+|---|---|---|
+| FIFO | 长任务(500us 截止) → 急任务(50us 截止) | **1** |
+| EDF | 急任务 → 长任务 | **0** |
+
+## Roofline 自动标定：别手填 spec
+
+`calibrate.hpp` 从一批实测点反推峰值：取实测达到过的最大带宽与最大算力。
+**输出恒为下界**（`lower_bound=true`）——你没跑出更快的，不代表机器更快。
+想要真峰值得看 spec 或厂商工具；这个函数的作用是把"凭感觉填"换成"凭数据填"。
+
 ## 尾延迟预算：为什么不能把各段 P99 相加
 
 实测（`test_latency_budget` 的场景：两段各 1% 的尖峰，且**不在同一帧**）：
@@ -189,6 +213,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/ab_test.hpp` | 百分位 bootstrap A/B 检验：判"优化到底有没有效"，不假设正态 |
 | `include/det_rt/sha256.hpp` | FIPS 180-4 的 SHA-256（已知向量自测），给证据链用 |
 | `include/det_rt/replay_verify.hpp` | 确定性回放三态判定：Confirmed / Refuted / InsufficientEvidence |
+| `include/det_rt/admission.hpp` | 准入控制：按历史 P99 预测会不会超期，提前降级而不是等超时 |
+| `include/det_rt/batching.hpp` | 连续批处理调度（FIFO / EDF），批内并行、批间串行 |
+| `include/det_rt/calibrate.hpp` | Roofline 自动标定：用实测点反推带宽/算力**下界**，不靠手填 spec |
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
@@ -200,7 +227,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 21 组不变量测试 |
+| `tests/test_core.cpp` | 24 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
