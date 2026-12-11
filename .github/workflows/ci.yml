@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 13 组不变量测试
+      - name: 编译 + 跑 15 组不变量测试
         run: CXX=clang++ ./build.sh
 
       - name: 打印基准表（Linux 数字，非 Orin）
@@ -24,6 +24,9 @@ jobs:
 
       - name: 端到端演示（引擎停发后必须走到 fail-closed）
         run: ./build/det_rt_demo
+
+      - name: UMA 带宽实测（Linux 上数字才可信）
+        run: ./build/det_rt_uma_bench 4 2
 
       - name: 检查没有残留的占位实现
         run: |

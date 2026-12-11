@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <string>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,8 @@
 #include "det_rt/liveness_arena.hpp"
 #include "det_rt/malloc_guard.hpp"
 #include "det_rt/paged_kv_pool.hpp"
+#include "det_rt/placement.hpp"
+#include "det_rt/roofline.hpp"
 #include "det_rt/rtc_controller.hpp"
 #include "det_rt/safety_fsm.hpp"
 #include "det_rt/sm_partition.hpp"
@@ -294,6 +297,73 @@ void test_jerk_feedforward() {
     CHECK(lag_ff < 0.02);             // 斜坡上稳态滞后应接近 0
 }
 
+void test_roofline() {
+    // 带宽受限：算术强度远低于机器平衡点
+    const det_rt::MachineProfile m{1000.0, 20000.0};  // 1 TB/s, 20 TFLOP/s → 平衡点 20 FLOP/Byte
+    CHECK_NEAR(m.balance_flops_per_byte(), 20.0, 1e-9);
+
+    det_rt::OpProfile memcpy_like{};
+    memcpy_like.bytes = 1000000000ULL;  // 1e9 B，配合 2ms 正好 500 GB/s
+    memcpy_like.flops = 1ULL << 20;   // 几乎不算
+    memcpy_like.seconds = 0.002;      // 500 GB/s
+    const auto v = det_rt::analyze(memcpy_like, m);
+    CHECK(v.valid);
+    CHECK(v.bandwidth_bound);
+    CHECK_NEAR(v.achieved_gbs, 500.0, 0.5);
+    CHECK_NEAR(v.bandwidth_util, 0.5, 0.002);
+    CHECK(det_rt::headroom(memcpy_like, m) > 0.4);  // 还有一半空间
+
+    // 算力受限：强度远高于平衡点
+    det_rt::OpProfile matmul_like{};
+    matmul_like.bytes = 1ULL << 20;
+    matmul_like.flops = 1ULL << 30;
+    matmul_like.seconds = 0.05;
+    const auto w = det_rt::analyze(matmul_like, m);
+    CHECK(w.valid);
+    CHECK(!w.bandwidth_bound);
+    CHECK_NEAR(w.intensity, 1024.0, 1.0);
+
+    // 非法输入必须返回 invalid，而不是编个数字
+    CHECK(!det_rt::analyze({0, 0, 0.0}, m).valid);
+    CHECK(det_rt::roofline_seconds(memcpy_like, {}) == 0.0);
+}
+
+void test_placement() {
+    const det_rt::MachineProfile cpu{200.0, 1000.0};        // 200 GB/s, 1 TFLOP/s
+    const det_rt::AccelProfile accel{{2000.0, 20000.0}, 50.0, 10.0};  // 50 GB/s 往返搬运, 10us 启动
+
+    // 大搬运 + 小算力：搬运成本吃掉加速比，应该留在 CPU
+    det_rt::OpProfile copy_op{};
+    copy_op.bytes = 64ULL << 20;
+    copy_op.flops = 1ULL << 24;
+    copy_op.seconds = 0.001;
+    auto d = det_rt::decide(copy_op, cpu, accel, 1e9);
+    CHECK(d.place == det_rt::Place::Cpu);
+    CHECK(d.cpu_us < d.accel_us);
+
+    // 小搬运 + 大算力：应该上加速器
+    det_rt::OpProfile compute_op{};
+    compute_op.bytes = 4ULL << 20;
+    compute_op.flops = 100ULL << 30;
+    compute_op.seconds = 0.01;
+    d = det_rt::decide(compute_op, cpu, accel, 1e9);
+    CHECK(d.place == det_rt::Place::Accelerator);
+
+    // 截止时间只有 CPU 能满足（加速器有 10us 启动开销）
+    det_rt::OpProfile tiny{};
+    tiny.bytes = 1024;
+    tiny.flops = 1024;
+    tiny.seconds = 1e-7;
+    d = det_rt::decide(tiny, cpu, accel, 0.5);
+    CHECK(d.place == det_rt::Place::Cpu);
+    CHECK(std::string(d.reason) == "accel-misses-deadline");
+
+    // 搬运带宽为 0 的加速器：永远不该被选中
+    const det_rt::AccelProfile dead{{2000.0, 20000.0}, 0.0, 10.0};
+    d = det_rt::decide(compute_op, cpu, dead, 1e9);
+    CHECK(d.place == det_rt::Place::Cpu);
+}
+
 void test_sm_partition_degrade() {
     det_rt::SmPartitionManager mgr({4, 12});
     CHECK(mgr.urgent_sm_count() == 4);
@@ -400,6 +470,8 @@ int main() {
     RUN(test_kv_pool);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
+    RUN(test_roofline);
+    RUN(test_placement);
     RUN(test_sm_partition_degrade);
     RUN(test_safety_fsm);
     RUN(test_histogram);

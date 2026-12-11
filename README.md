@@ -73,6 +73,41 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## CPU–GPU 协同：Roofline 定界 + 放置决策 + UMA 争抢实测
+
+三个真东西，不依赖 NVIDIA 卡也能验证：
+
+1. **`roofline.hpp`**：给定机器峰值（带宽 / 算力）与一次计算的实测量，算出算术强度、
+   机器平衡点、带宽利用率，判断这段是**带宽受限**还是**算力受限**——决定该去减字节数
+   （融合 / 量化 / 零拷贝）还是去优化算子。`test_roofline` 覆盖两种受限类型与非法输入。
+2. **`placement.hpp`**：估算「放 CPU」和「放加速器」各自耗时（加速器侧含启动开销 +
+   H2D/D2H 往返 + 计算），在能满足截止时间的方案里挑快的。**搬运成本经常吃掉加速比**，
+   这就是 CPU–GPU 协同调度最核心的一句话。`test_placement` 覆盖"大搬运留 CPU"、
+   "小搬运大算力上加速器"、"只有 CPU 满足截止时间"、"搬运带宽为 0 的加速器永不选中"。
+3. **`det_rt_uma_bench`**：本机 M5 和 Jetson Orin 同属统一内存（UMA）架构，CPU 与 GPU
+   共享一块 LPDDR，所以**带宽争抢这件事在 Mac 上就能真测**。
+
+```bash
+./build/det_rt_uma_bench            # 默认 4 线程风暴 / 3 秒
+./build/det_rt_uma_bench 8 3 512    # 8 线程 / 3 秒 / 512 KiB 工作集
+```
+
+本机一次实跑：
+
+```
+[带宽] 单线程 STREAM（64 MiB 缓冲，read+write）
+  1 线程  88.6 GB/s
+[带宽] 并发线程（各自 64 MiB，测全机饱和带宽）
+  4 线程  115.4 GB/s（合计，每线程 28.9 GB/s）
+[Roofline] 以 115.4 GB/s 为上限：搬运 128.0 MiB 的理论下限 = 1.163 ms
+[结论] 挤压下反而更快（33%）：这台机器在被压满时升频，DVFS 的收益盖过了带宽争抢的损失
+```
+
+**诚实结论**：带宽数字（88.6 / 115.4 GB/s）是可复现的；**控制环延迟与"缓存被挤出"的
+测量在 macOS 上不可信**——DVFS 升频与调度器噪声都能盖过争抢效应（同一台机器重复跑
+P99.9 能差一个量级）。要拿到干净对照，必须上 Linux 并把频率钉死：
+`cpupower frequency-set -g performance`。这一点写进了 bench 的输出里，不粉饰。
+
 ## 本机实测（macOS 27 / Apple M5，**不是 Orin 数据**）
 
 `./build/det_rt_bench` 输出（一次代表性运行；同一台机器重复跑会在区间内浮动，见下方读法）：
@@ -116,6 +151,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | 文件 | 职责 |
 |---|---|
 | `include/det_rt/engine.hpp` | 引擎层边界：`ObsFrame` / `ActionChunkOut` / `IEngine` + 无依赖替身 |
+| `include/det_rt/roofline.hpp` | Roofline 定界：算术强度 vs 机器平衡点，判断带宽受限还是算力受限 |
+| `include/det_rt/placement.hpp` | CPU/加速器放置决策：搬运成本 + 启动开销 vs 截止时间 |
+| `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
 | `include/det_rt/triple_buffer.hpp` | Wait-Free SPSC 三缓冲（双方各一次 atomic exchange） |
@@ -126,7 +164,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 13 组不变量测试 |
+| `tests/test_core.cpp` | 15 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
