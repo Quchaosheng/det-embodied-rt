@@ -73,6 +73,33 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## 决策链：七个模块串成一次真闭环
+
+```bash
+./build/det_rt_pipeline_demo
+```
+
+一次跑的完整输出（真算，不是打印假数据）：
+
+```
+[1 传输模型] 固定开销 5.0 us + 每字节 5.000e-05 us（等效 20 GB/s）
+[2 图分区  ] 2 段（加速器 2 个算子 / CPU 5 个），估计 281.4 us vs 全 CPU 413.0 us
+
+帧    剩余预算us   准入        量化误   门禁   控制环
+12    4500.0       RunReduced  0.0000   Pass   ok      ← 带宽被挤压，降级
+30    1000.0       Reject      -        -      -       ← 预算不足
+
+汇总
+  帧数      40（满配 36 / 降级 3 / 拒绝 1）
+  量化误差  0.000006（等于理论上界 scale/2）
+  门禁      Pass 39 / Fail 0
+  批处理    FIFO 1 miss / EDF 0 miss
+  端到端P99 19000 us（各段相加口径 23000 us，高估 21%）
+```
+
+一条链上每个环节都能单独解释：**搬运多贵 → 哪些算子该上加速器 → 这帧要不要降级 →
+量化后还对不对 → 控制环这一拍能不能出**。
+
 ## 数值等价门禁：换了推理后端之后，"对不对"要能判定
 
 `parity.hpp` 三个指标一起看，缺一个都会漏：
@@ -287,6 +314,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `tests/test_core.cpp` | 31 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
+| `src/det_rt_pipeline_demo.cpp` | 七模块决策链：传输模型 → 图分区 → 准入 → 量化 → 门禁 → 控制环 |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
 | `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |

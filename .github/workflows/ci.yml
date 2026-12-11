@@ -25,6 +25,9 @@ jobs:
       - name: 端到端演示（引擎停发后必须走到 fail-closed）
         run: ./build/det_rt_demo
 
+      - name: 端到端决策链（预算 → 准入 → 分区 → 量化 → 门禁 → 控制环）
+        run: ./build/det_rt_pipeline_demo
+
       - name: UMA 带宽实测（Linux 上数字才可信）
         run: ./build/det_rt_uma_bench 4 2
 

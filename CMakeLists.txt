@@ -41,6 +41,10 @@ add_executable(det_rt_demo src/det_rt_demo.cpp)
 target_link_libraries(det_rt_demo PRIVATE det_rt_core det_rt_malloc_guard pthread)
 target_compile_options(det_rt_demo PRIVATE -Wall -Wextra -Werror)
 
+add_executable(det_rt_pipeline_demo src/det_rt_pipeline_demo.cpp)
+target_link_libraries(det_rt_pipeline_demo PRIVATE det_rt_core det_rt_malloc_guard pthread)
+target_compile_options(det_rt_pipeline_demo PRIVATE -Wall -Wextra -Werror)
+
 add_executable(det_rt_uma_bench src/det_rt_uma_bench.cpp)
 target_link_libraries(det_rt_uma_bench PRIVATE det_rt_core det_rt_malloc_guard pthread)
 target_compile_options(det_rt_uma_bench PRIVATE -Wall -Wextra -Werror)
