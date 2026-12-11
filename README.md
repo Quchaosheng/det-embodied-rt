@@ -103,7 +103,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | 项 | 状态 |
 |---|---|
 | CUDA 12.4+ Green Contexts SM 切片（`sm_partition.hpp`） | 只有 `DET_RT_ENABLE_CUDA=ON` 才编译；本机无 NVIDIA 驱动，**未编译过**，Linux + Orin 上首次构建需核对 CUDA 头文件 |
-| TensorRT `IGpuAllocator` 真实绑定 | 未接入；当前 `StaticBumpAllocator` 是它的同形替身（同样的 lock/违例语义） |
+| TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；默认构建里只有替身 `SyntheticEngine` |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
 | `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
 
@@ -125,6 +125,8 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
+| `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
+| `examples/tensorrt_engine/` | `TensorRtEngine : IEngine` 实现（**未编译**，需 Linux + TRT 10） |
 
 ## 下一步
 
