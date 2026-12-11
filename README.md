@@ -4,6 +4,40 @@
 
 不是模型转换脚本，也不是 demo 集合：仓库只解决端侧系统层的四个物理瓶颈——显存碎片、拷贝、异步节拍失配、尾延迟不可观测。
 
+## 定位：只做确定性，不做模型广度
+
+- 不接多模型、不做训练、不做 Web UI、不做模型转换脚本。
+- 只接 1 个 VLA 模型（SmolVLA），换模型只换 `IEngine` 的一个实现。
+- 换来一组可判定的性质：静态显存可复现、稳态 0 分配、跨块跳变有上界、超时必然刹停。
+
+## 分层（4 层，每层都能单独验证）
+
+| 层 | 职责 | 代码 | 怎么验证 |
+|---|---|---|---|
+| 接入层 | 一帧观测：帧号 + 硬件时间戳（真机换成 `V4L2`/`dma-buf` 句柄） | `engine.hpp` 的 `ObsFrame` | **未实现**，需板端 |
+| 引擎层 | 观测 → 动作块；只管延迟与抖动，不碰控制环 | `IEngine` / `SyntheticEngine` | `./build/det_rt_demo` |
+| 衔接层 | 前缀冻结 + 8 拍余弦过渡 + 超时 fail-closed | `rtc_controller.hpp` + `triple_buffer.hpp` | demo + `test_rtc_controller` |
+| 执行安全层 | 三阶 Jerk 限幅 + 四态看门狗（急停锁存） | `jerk_limiter.hpp` + `safety_fsm.hpp` | demo + 2 组测试 |
+| 资源层 | 静态显存规划、Prefix-KV 复用、分位数、零分配门禁 | `liveness_arena.hpp` 等 4 个 | 4 组测试 |
+
+## 跑一遍（3 秒）
+
+```bash
+./build.sh && ./build/det_rt_demo
+```
+
+```
+det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
+  引擎发块      : 45 块（10ms 推理 + 0~2ms 抖动，1.5s 后停发）
+  控制环        : 3000 拍，有效 1504 拍，fail-closed 1496 拍
+  包络实测      : max|a| = 6.00 rad/s^2（限 6.0）  max|Δa|/dt = 60.0 rad/s^3（限 60）
+  末态          : ESTOP_LATCHED（锁存需显式 acknowledge）
+  acknowledge() : 成功复位
+```
+
+引擎线程 1.5 秒后停发，控制环靠旧块继续跑，超时后整条链路自己走到 `ESTOP_LATCHED`——
+这不是断言，是真跑出来的状态机迁移。
+
 ```
         ┌──────────── 启动期一次 ────────────┐
         │ plan_static_arena() 区间图着色      │  64 张激活张量 → 一张静态偏移表
@@ -77,6 +111,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 
 | 文件 | 职责 |
 |---|---|
+| `include/det_rt/engine.hpp` | 引擎层边界：`ObsFrame` / `ActionChunkOut` / `IEngine` + 无依赖替身 |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
 | `include/det_rt/triple_buffer.hpp` | Wait-Free SPSC 三缓冲（双方各一次 atomic exchange） |
@@ -88,6 +123,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
 | `tests/test_core.cpp` | 10 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
+| `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 
 ## 下一步
