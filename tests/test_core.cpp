@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#include "det_rt/histogram.hpp"
+#include "det_rt/jerk_limiter.hpp"
+#include "det_rt/liveness_arena.hpp"
+#include "det_rt/malloc_guard.hpp"
+#include "det_rt/paged_kv_pool.hpp"
+#include "det_rt/rtc_controller.hpp"
+#include "det_rt/safety_fsm.hpp"
+#include "det_rt/sm_partition.hpp"
+#include "det_rt/triple_buffer.hpp"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::printf("[FAIL] %s:%d  %s\n", __FILE__, __LINE__, #cond);    \
+            ++g_failures;                                                    \
+        }                                                                    \
+    } while (false)
+
+#define CHECK_NEAR(a, b, tol) \
+    CHECK(std::fabs(static_cast<double>(a) - static_cast<double>(b)) <= static_cast<double>(tol))
+
+constexpr std::uint64_t kPeriodNs = 1000000ULL;  // 1kHz
+
+using Rtc = det_rt::RtcController<14, 50, 8>;
+
+void test_arena() {
+    const std::vector<det_rt::TensorLifespan> graph = {
+        {1, 16U << 20, 0, 9},   {2, 24U << 20, 1, 2}, {3, 24U << 20, 3, 4}, {4, 24U << 20, 5, 6},
+        {5, 24U << 20, 7, 8},   {6, 12U << 20, 2, 3}, {7, 12U << 20, 4, 5}, {8, 12U << 20, 6, 7},
+    };
+    const auto plan = det_rt::plan_static_arena(graph);
+
+    CHECK(plan.placements.size() == graph.size());
+    CHECK(plan.arena_bytes < plan.naive_bytes);
+    CHECK(plan.compression() > 0.50);  // 生命周期错开的激活张量必须真的被复用
+
+    for (const auto& p : plan.placements) {
+        CHECK(p.offset % 256U == 0U);
+        CHECK(p.offset + p.bytes <= plan.arena_bytes);
+    }
+    for (std::size_t i = 0; i < plan.placements.size(); ++i) {
+        for (std::size_t j = i + 1; j < plan.placements.size(); ++j) {
+            const auto& a = plan.placements[i];
+            const auto& b = plan.placements[j];
+            const bool time_overlap = det_rt::lifetimes_overlap(
+                {a.id, a.bytes, a.birth_step, a.death_step}, {b.id, b.bytes, b.birth_step, b.death_step});
+            const bool mem_overlap = std::max(a.offset, b.offset) < std::min(a.offset + a.bytes, b.offset + b.bytes);
+            CHECK(!(time_overlap && mem_overlap));
+        }
+    }
+    // 非 2 的幂对齐直接拒绝，不做静默降级
+    CHECK(det_rt::plan_static_arena(graph, 100).placements.empty());
+}
+
+void test_bump_allocator() {
+    det_rt::StaticBumpAllocator arena(1024);
+    void* p = arena.allocate(256);
+    CHECK(p != nullptr);
+    CHECK(reinterpret_cast<std::uintptr_t>(p) % 256U == 0U);
+    CHECK(arena.high_water_mark() == 256);
+    arena.lock();
+    CHECK(arena.locked());
+    CHECK(arena.allocate(64) == nullptr);
+    CHECK(arena.violations() == 1);
+}
+
+void test_triple_buffer_semantics() {
+    det_rt::WaitFreeTripleBuffer<std::uint64_t> buf;
+    std::uint64_t v = 0;
+    CHECK(!buf.consume(v));  // 未写过：读端拿不到脏数据
+    buf.publish(41);
+    CHECK(buf.consume(v) && v == 41);
+    buf.publish(42);
+    buf.publish(43);  // 中间值允许被覆盖
+    CHECK(buf.consume(v) && v == 43);
+    CHECK(!buf.consume(v));
+}
+
+void test_triple_buffer_stress() {
+    det_rt::WaitFreeTripleBuffer<std::uint64_t> buf;
+    constexpr std::uint64_t kCount = 200000;
+    std::atomic<bool> writer_done{false};
+
+    std::thread writer([&] {
+        for (std::uint64_t i = 1; i <= kCount; ++i) buf.publish(i);
+        writer_done.store(true, std::memory_order_release);
+    });
+
+    bool monotonic = true;
+    std::uint64_t last = 0;
+    std::uint64_t seen = 0;
+    std::uint64_t v = 0;
+    while (!writer_done.load(std::memory_order_acquire)) {
+        if (buf.consume(v)) {
+            if (v < last) monotonic = false;
+            last = v;
+            ++seen;
+        }
+    }
+    writer.join();
+    while (buf.consume(v)) {
+        if (v < last) monotonic = false;
+        last = v;
+        ++seen;
+    }
+
+    CHECK(monotonic);           // 不允许撕裂读：读到的值必须单调
+    CHECK(seen > 0);
+    CHECK(last == kCount);      // 最后一次消费必须是最新值
+}
+
+void test_jerk_limiter() {
+    det_rt::JerkLimiter limiter;
+    limiter.reset(0.0);
+    const det_rt::MotionLimits limits{1.0, 5.0, 50.0};
+    const double dt = 1.0 / 1000.0;
+
+    double out = 0.0;
+    double prev_a = 0.0;
+    double max_da = 0.0;
+    double max_a = 0.0;
+    double max_v = 0.0;
+    bool ok = true;
+    for (int i = 0; i < 3000; ++i) {
+        ok = limiter.step(1.0, dt, limits, out) && ok;
+        max_da = std::max(max_da, std::fabs(limiter.acceleration() - prev_a));
+        prev_a = limiter.acceleration();
+        max_a = std::max(max_a, std::fabs(limiter.acceleration()));
+        max_v = std::max(max_v, std::fabs(limiter.velocity()));
+    }
+    CHECK(ok);
+    CHECK(max_da <= limits.jmax * dt + 1e-9);  // 加加速度包络
+    CHECK(max_a <= limits.amax + 1e-9);        // 加速度包络
+    CHECK(max_v <= limits.vmax + 1e-9);        // 速度包络
+    CHECK_NEAR(out, 1.0, 0.01);                // 3 秒内收敛
+
+    const double before = limiter.position();
+    double ignored = 0.0;
+    CHECK(!limiter.step(std::nan(""), dt, limits, ignored));  // 非法输入 fail-closed
+    CHECK_NEAR(limiter.position(), before, 1e-12);
+}
+
+void test_rtc_controller() {
+    Rtc rtc;
+    std::array<float, 14> out{};
+
+    Rtc::Chunk a{};
+    a.generation = 1;
+    a.infer_start_ns = 0;
+    a.ready_ns = 10 * kPeriodNs;  // 推理耗时 10ms
+    for (std::size_t i = 0; i < 50; ++i) a.q[i][0] = static_cast<float>(i);
+    rtc.publish(a);
+
+    CHECK(rtc.tick(a.ready_ns, kPeriodNs, 50 * kPeriodNs, out));
+    CHECK_NEAR(out[0], 10.0, 1e-6);  // 前缀冻结：从第 10 步起，而不是第 0 步
+
+    Rtc::Chunk b{};
+    b.generation = 2;
+    b.infer_start_ns = a.ready_ns;
+    b.ready_ns = a.ready_ns + 10 * kPeriodNs;
+    for (auto& row : b.q) row.fill(100.0f);
+    rtc.publish(b);
+
+    std::array<float, 14> prev = out;
+    float max_delta = 0.0F;
+    bool ok = true;
+    for (int k = 0; k < 40; ++k) {
+        const std::uint64_t now = b.ready_ns + static_cast<std::uint64_t>(k) * kPeriodNs;
+        ok = rtc.tick(now, kPeriodNs, 50 * kPeriodNs, out) && ok;
+        max_delta = std::max(max_delta, std::fabs(out[0] - prev[0]));
+        prev = out;
+    }
+    CHECK(ok);
+    CHECK_NEAR(out[0], 100.0, 1e-3);
+    CHECK(max_delta < 20.0F);  // 90 的跳变被 8 拍余弦窗口摊开
+
+    std::array<float, 14> stale{};
+    CHECK(!rtc.tick(b.ready_ns + 51 * kPeriodNs, kPeriodNs, 50 * kPeriodNs, stale));  // 超时 fail-closed
+}
+
+void test_kv_pool() {
+    det_rt::PrefixKvPool pool(4, 16, 64);
+    CHECK(pool.bytes_per_slot() == 1024);
+    CHECK(pool.slot_data(0) != pool.slot_data(1));
+
+    CHECK(!pool.lookup(7));
+    pool.insert(7);
+    CHECK(pool.lookup(7));
+    CHECK(pool.hits() == 1);
+    CHECK(pool.misses() == 1);
+
+    for (std::uint64_t k = 8; k < 20; ++k) pool.insert(k);
+    CHECK(pool.evictions() > 0);
+    CHECK(!pool.lookup(7));  // 4 槽 LRU：7 最久未用，已被淘汰
+}
+
+void test_safety_fsm() {
+    det_rt::SafetySupervisor sup;
+    det_rt::SafetyInputs in{};
+    CHECK(sup.update(in) == det_rt::SafetyState::Nominal);
+
+    in.control_ok = false;
+    in.stale_ticks = 1;
+    CHECK(sup.update(in) == det_rt::SafetyState::Extrapolate);
+    in.stale_ticks = in.stale_limit;
+    CHECK(sup.update(in) == det_rt::SafetyState::DampedBrake);
+    in.model_alive = false;
+    in.stale_ticks = 2U * in.stale_limit;
+    CHECK(sup.update(in) == det_rt::SafetyState::EstopLatched);
+    CHECK(sup.acknowledge());  // 急停可复位
+    CHECK(sup.state() == det_rt::SafetyState::Nominal);
+    CHECK(!sup.acknowledge());  // 非急停态复位无效
+}
+
+void test_histogram() {
+    det_rt::FixedHistogram<4096> hist;
+    CHECK(hist.quantile(0.5) == 0);
+    for (std::uint64_t v = 1; v <= 1000; ++v) hist.record(v);
+    CHECK(hist.count() == 1000);
+    CHECK(hist.max() == 1000);
+    CHECK(hist.quantile(0.5) == 501);
+    CHECK(hist.quantile(0.99) == 991);
+    CHECK(hist.quantile(0.999) == 1000);
+    CHECK(hist.quantile(0.0) == 1);
+    CHECK(hist.quantile(1.0) == 1000);
+    hist.reset();
+    CHECK(hist.count() == 0);
+}
+
+void test_zero_alloc_steady_state() {
+    auto hist = std::make_unique<det_rt::FixedHistogram<(1U << 16)>>();
+    auto pool = std::make_unique<det_rt::PrefixKvPool>(64, 16, 64);
+    auto rtc = std::make_unique<Rtc>();
+    std::array<float, 14> out{};
+
+    Rtc::Chunk chunk{};
+    chunk.infer_start_ns = 0;
+    chunk.ready_ns = 10 * kPeriodNs;
+    for (std::size_t i = 0; i < 50; ++i) {
+        for (std::size_t j = 0; j < 14; ++j) chunk.q[i][j] = 0.01F * static_cast<float>(i + j);
+    }
+
+    // 预热：把 stdio/分配器的懒初始化全部跑掉，再进稳态窗口
+    for (int i = 0; i < 200; ++i) {
+        chunk.generation = static_cast<std::uint64_t>(i);
+        rtc->publish(chunk);
+        rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
+        hist->record(static_cast<std::uint64_t>(i));
+        pool->lookup(static_cast<std::uint64_t>(i % 32));
+    }
+
+    det_rt::malloc_guard::reset();
+    det_rt::malloc_guard::lock();
+    for (int i = 0; i < 100000; ++i) {
+        chunk.generation = static_cast<std::uint64_t>(i + 1000);
+        rtc->publish(chunk);
+        rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
+        hist->record(static_cast<std::uint64_t>(i));
+        pool->lookup(static_cast<std::uint64_t>(i % 64));
+    }
+    det_rt::malloc_guard::unlock();
+
+    CHECK(det_rt::malloc_guard::violations() == 0);  // 稳态 10 万周期零堆分配
+}
+
+#define RUN(fn)                          \
+    do {                                 \
+        const int before = g_failures;   \
+        fn();                            \
+        if (g_failures == before) std::printf("[PASS] %s\n", #fn); \
+    } while (false)
+
+}  // namespace
+
+int main() {
+    std::printf("det-embodied-rt core tests (C++20, no CUDA required)\n");
+    RUN(test_arena);
+    RUN(test_bump_allocator);
+    RUN(test_triple_buffer_semantics);
+    RUN(test_triple_buffer_stress);
+    RUN(test_jerk_limiter);
+    RUN(test_rtc_controller);
+    RUN(test_kv_pool);
+    RUN(test_safety_fsm);
+    RUN(test_histogram);
+    RUN(test_zero_alloc_steady_state);
+
+    if (g_failures != 0) {
+        std::printf("\n%d CHECK(s) FAILED\n", g_failures);
+        return 1;
+    }
+    std::printf("\nALL PASS\n");
+    return 0;
+}

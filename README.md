@@ -1,0 +1,96 @@
+# det-embodied-rt
+
+具身端侧推理运行时：把「低频大模型推理」和「高频硬实时控制」放进同一颗 SoC 里，并且让每一层都**可判定**——显存规划可复现、动作流零堆分配、跨块切换有界、超时必然刹停。
+
+不是模型转换脚本，也不是 demo 集合：仓库只解决端侧系统层的四个物理瓶颈——显存碎片、拷贝、异步节拍失配、尾延迟不可观测。
+
+```
+        ┌──────────── 启动期一次 ────────────┐
+        │ plan_static_arena() 区间图着色      │  64 张激活张量 → 一张静态偏移表
+        │ StaticBumpAllocator  锁死后禁分配   │  稳态任何再分配 = 违例
+        └────────────────┬───────────────────┘
+                         ▼
+ [推理线程 10–30Hz] ──WaitFreeTripleBuffer──► [控制线程 1kHz]
+   Chunk{gen, t_start, t_ready, q[50][14]}      RtcController
+                         │                        ├─ 前缀冻结：从 delay_steps 起，不回头
+                         │                        ├─ 8 拍余弦过渡：跨块不跳变
+                         │                        └─ 超时 → false（fail-closed）
+                         ▼
+                 SafetySupervisor   NOMINAL → EXTRAPOLATE → DAMPED_BRAKE → ESTOP_LATCHED
+                         ▼
+                 JerkLimiter  位置/速度/加速度/加加速度四重包络
+```
+
+## 已验证（本机 `./build.sh`，10/10 通过）
+
+| 不变量 | 证据 |
+|---|---|
+| 时间重叠的张量永不共用地址 | `test_arena`：8 张量规划后两两检查（时间重叠 ∧ 内存重叠）恒假 |
+| 静态复用真的省显存 | `test_arena`：压缩率 > 50%（bench 实测 83.3%） |
+| 稳态零堆分配 | `test_zero_alloc_steady_state`：10 万拍控制环 `operator new` 违例 = 0 |
+| 三缓冲不撕裂、不阻塞 | `test_triple_buffer_stress`：20 万次双线程 SPSC，读值单调、末值必达最新 |
+| 前缀冻结 | `test_rtc_controller`：推理 10ms → 首拍输出取第 10 步而非第 0 步 |
+| 跨块切换有界 | `test_rtc_controller`：90 的指令跳变被摊到单拍 < 20 |
+| 超时必然刹停 | `test_rtc_controller`：超时窗口外 `tick()` 返回 false |
+| 四态看门狗只升不降 | `test_safety_fsm`：只能显式 `acknowledge()` 退出急停锁存 |
+| 三阶包络不越界 | `test_jerk_limiter`：3000 拍内 \|Δa\| ≤ jmax·dt、\|a\| ≤ amax、\|v\| ≤ vmax |
+| 分位数精确 | `test_histogram`：1..1000 的 P50/P99/P99.9 = 501/991/1000 |
+
+## 本机实测（macOS 27 / Apple M5，**不是 Orin 数据**）
+
+`./build/det_rt_bench` 输出（一次代表性运行；同一台机器重复跑会在区间内浮动，见下方读法）：
+
+```
+[arena ] tensors=64  naive=1152.0 MiB  arena=192.0 MiB  compression=83.3%
+[rtc   ] 60000 ticks @1kHz  avg=67.0 ns/tick  最差 1000 拍批均=143.9 ns/tick
+[rtc   ] 跨块切换单拍最大指令跳变=0.001827 rad（8 拍余弦窗口）
+[triple] 1000000 publish+consume  2.0 ns/op
+[kv    ] 1000000 lookups  9.7 ns/op  hit=100.0%  evictions=0  pool=1024 KiB
+[jerk  ] max|da/dt|=56.89 (限 60)  max|a|=4.00 (限 8)  max|v|=1.50 (限 1.5)
+[rtc   ] 稳态单拍（无新块）=5.6 ns/tick
+[alloc ] 稳态 200,000 拍  operator new=0  违例=0
+```
+
+读法：**稳态单拍 5.6–7.8 ns** 是纯控制路径；**avg 67–122 ns/tick** 里混了每 33 拍一次的 2.8KB 动作块拷贝（换块那拍会冲掉 L1，把后续几拍一起拖慢），也受本机负载影响。这两个数一起看才有意义，别单独引用 avg。
+
+## 构建
+
+```bash
+./build.sh                     # 只用 clang++，无需 cmake
+# 或
+cmake -S . -B build && cmake --build build && ctest --test-dir build -V
+```
+
+`build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表。
+
+## 没验证的部分（别当成已完成）
+
+| 项 | 状态 |
+|---|---|
+| CUDA 12.4+ Green Contexts SM 切片（`sm_partition.hpp`） | 只有 `DET_RT_ENABLE_CUDA=ON` 才编译；本机无 NVIDIA 驱动，**未编译过**，Linux + Orin 上首次构建需核对 CUDA 头文件 |
+| TensorRT `IGpuAllocator` 真实绑定 | 未接入；当前 `StaticBumpAllocator` 是它的同形替身（同样的 lock/违例语义） |
+| Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
+| `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
+
+## 代码地图
+
+| 文件 | 职责 |
+|---|---|
+| `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
+| `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
+| `include/det_rt/triple_buffer.hpp` | Wait-Free SPSC 三缓冲（双方各一次 atomic exchange） |
+| `include/det_rt/jerk_limiter.hpp` | 单关节三阶包络限幅 |
+| `include/det_rt/safety_fsm.hpp` | 四态看门狗，急停锁存需显式复位 |
+| `include/det_rt/paged_kv_pool.hpp` | 定长块前缀 KV 复用池（LRU 淘汰，零分配） |
+| `include/det_rt/histogram.hpp` | 固定窗口精确分位数 |
+| `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
+| `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
+| `tests/test_core.cpp` | 10 组不变量测试 |
+| `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
+| `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
+
+## 下一步
+
+1. `DET_RT_ENABLE_CUDA=ON` 在 Linux 上把 `sm_partition.hpp` 编过，补 `cuInit` 失败路径的单测。
+2. 接 TensorRT：`StaticBumpAllocator` 包成 `IGpuAllocator`，把 `plan_static_arena` 的偏移表喂给 `setTensorAddress`。
+3. 租 Orin 跑 `det_rt_bench`，把上面那张表的 M5 数字换成 `aarch64` UMA 数字（含功耗墙）。
