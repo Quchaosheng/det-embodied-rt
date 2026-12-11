@@ -11,6 +11,8 @@
 | 静态显存规划、三缓冲、Jerk 限幅、四态看门狗 | ✅ | 都是纯算法/并发，不需要硬件 |
 | 7 跳因果 DAG、证据门禁、时钟回归、Perfetto JSON | ✅ | `./build/rtopt_cli --synthetic` |
 | 1kHz 抖动压测（chaos_bench） | ✅ | macOS 上跑得通，只是走 QoS 而非 SCHED_FIFO |
+| **内存带宽实测（UMA 争抢）** | ✅ | `det_rt_uma_bench`：M5 单线程 88.6 GB/s、4 线程饱和 115.4 GB/s，可复现 |
+| **Roofline 定界 / 放置决策** | ✅ | 纯算法，`test_roofline` / `test_placement` |
 | 简历 PDF（2 页、文字层） | ✅ | Pages 导出 |
 | 构建脚本、CI 配置、文档、验收脚本 | ✅ | `audit.sh` / `verify_all.sh` |
 
@@ -34,6 +36,16 @@
 3. **补真机数字**：租 Orin 2–3 天，按 `ORIN-CHECKLIST.md` 走一遍。
 
 **注意**：云上 Docker 容器通常没有 `CAP_BPF` 和宿主机 `PREEMPT_RT`，eBPF 与实时性实验要用独立 KVM 虚拟机或物理机。
+
+## 一个反直觉的发现：Mac 也能测一部分「CPU–GPU 争抢」
+
+M5 和 Orin 都是**统一内存（UMA）**：CPU 与 GPU 共享一块 LPDDR，带宽是全机共享资源。
+所以「带宽打满 → 其他单元变慢」这件事在 Mac 上能真测，`det_rt_uma_bench` 就是在做这个。
+
+但只能测到**带宽**这一层：
+- ✅ 可复现：单线程 / 多线程可达到的 GB/s
+- ❌ 不可信：1kHz 控制环的尾延迟。macOS 的 DVFS 升频会盖过争抢损失，调度器噪声让
+  P99.9 每次跑能差一个量级。要干净对照必须 Linux + `cpupower frequency-set -g performance`。
 
 ## Mac 上唯一还能继续做的
 
