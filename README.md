@@ -109,6 +109,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；默认构建里只有替身 `SyntheticEngine` |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
 | `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
+| 进程级 malloc 拦截（`tools/`） | 只有 Linux 路径，**本机未验证**；macOS 的 dyld 插桩与可执行文件自定义 malloc 两条路都试过，均不通（启动期崩溃 / 调用不绑定），已写进 `build_guard.sh` |
 
 ## 代码地图
 
@@ -129,6 +130,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
+| `tools/malloc_guard_preload.c` | 进程级 malloc 拦截（**仅 Linux**，macOS 上 dyld 插桩实测会崩） |
 | `examples/tensorrt_engine/` | `TensorRtEngine : IEngine` 实现（**未编译**，需 Linux + TRT 10） |
 
 ## 下一步
