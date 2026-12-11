@@ -73,6 +73,37 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## 尾延迟预算：为什么不能把各段 P99 相加
+
+实测（`test_latency_budget` 的场景：两段各 1% 的尖峰，且**不在同一帧**）：
+
+```
+q=0.500  真实端到端=20 ns   各段相加=20 ns   高估 0%
+q=0.950  真实端到端=20 ns   各段相加=20 ns   高估 0%
+q=0.990  真实端到端=210 ns  各段相加=300 ns  高估 43%
+```
+
+道理很直接：尖峰错开时，端到端只有一帧同时踩到两边。所以**尾延迟预算必须按帧求和后再取分位**，
+不能各段分位相加——后者会让你白留 40% 的余量，或者反过来按错误的预算去砍某一段。
+
+## A/B 检验：别拿两个均值下结论
+
+`ab_test.hpp` 用百分位 bootstrap（默认 2000 次重采样、95% 置信区间、确定性随机源），
+区间跨 0 就判"没有证据说明有差异"。延迟数据是长尾的，t 检验在这里前提不成立。
+
+## 确定性回放：先证明行为等价，再谈快慢
+
+`replay_verify.hpp` 把每帧事件链 + 帧号压成 SHA-256 指纹（`sha256.hpp` 是 FIPS 180-4
+自实现，用 `"abc"` / 空串 / 448 字节串三个已知向量自测）。三态判定而不是二态：
+
+| 判定 | 含义 |
+|---|---|
+| `Confirmed` | 指纹逐帧一致 |
+| `Refuted` | 有帧不一致，并指出第一处不一致的帧号 |
+| `InsufficientEvidence` | 帧数对不上或有空记录——重放不完整，**不能下结论** |
+
+帧号也参与哈希，所以"帧错位但内容相同"会被判 Refuted，不会被误判成一致。
+
 ## CPU–GPU 协同：Roofline 定界 + 放置决策 + UMA 争抢实测
 
 三个真东西，不依赖 NVIDIA 卡也能验证：
@@ -154,6 +185,10 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/roofline.hpp` | Roofline 定界：算术强度 vs 机器平衡点，判断带宽受限还是算力受限 |
 | `include/det_rt/placement.hpp` | CPU/加速器放置决策：搬运成本 + 启动开销 vs 截止时间 |
 | `include/det_rt/graph_partition.hpp` | 计算图按后端分区（DP + 显存预算修剪），对标 ORT EP / ggml backend sched |
+| `include/det_rt/latency_budget.hpp` | 尾延迟预算：端到端 P99 ≠ 各段 P99 之和（实测高估 43%），按热点帧分解切预算 |
+| `include/det_rt/ab_test.hpp` | 百分位 bootstrap A/B 检验：判"优化到底有没有效"，不假设正态 |
+| `include/det_rt/sha256.hpp` | FIPS 180-4 的 SHA-256（已知向量自测），给证据链用 |
+| `include/det_rt/replay_verify.hpp` | 确定性回放三态判定：Confirmed / Refuted / InsufficientEvidence |
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
@@ -165,7 +200,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 17 组不变量测试 |
+| `tests/test_core.cpp` | 21 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |

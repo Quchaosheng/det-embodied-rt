@@ -15,7 +15,11 @@
 #include "det_rt/liveness_arena.hpp"
 #include "det_rt/malloc_guard.hpp"
 #include "det_rt/paged_kv_pool.hpp"
+#include "det_rt/ab_test.hpp"
 #include "det_rt/graph_partition.hpp"
+#include "det_rt/latency_budget.hpp"
+#include "det_rt/replay_verify.hpp"
+#include "det_rt/sha256.hpp"
 #include "det_rt/placement.hpp"
 #include "det_rt/roofline.hpp"
 #include "det_rt/rtc_controller.hpp"
@@ -318,6 +322,121 @@ void test_kv_cow() {
     }
 }
 
+void test_sha256() {
+    // FIPS 180-4 已知向量
+    CHECK(det_rt::sha256_hex("") ==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(det_rt::sha256_hex("abc") ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(det_rt::sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    // 超过一个 block（64B）的输入，验证分块与长度填充
+    const std::string long_input(1000, 'a');
+    CHECK(det_rt::sha256_hex(long_input).size() == 64);
+    CHECK(det_rt::sha256_hex(long_input) != det_rt::sha256_hex("abc"));
+}
+
+void test_replay_verify() {
+    std::vector<det_rt::FrameRecord> base;
+    for (std::uint64_t i = 0; i < 5; ++i) base.push_back({i, "q[0]=1.0;q[1]=2.0;"});
+
+    // 完全一致
+    auto r = det_rt::verify_replay(base, base);
+    CHECK(r.verdict == det_rt::ReplayVerdict::Confirmed);
+    CHECK(r.compared_frames == 5);
+    CHECK(!r.has_mismatch);
+
+    // 第 3 帧内容变了 -> Refuted，并指出帧号
+    auto tweaked = base;
+    tweaked[3].payload = "q[0]=1.5;q[1]=2.0;";
+    r = det_rt::verify_replay(base, tweaked);
+    CHECK(r.verdict == det_rt::ReplayVerdict::Refuted);
+    CHECK(r.has_mismatch);
+    CHECK(r.first_mismatch_frame == 3);
+
+    // 帧数不同 -> 证据不足（不是"证伪"）
+    auto short_replay = base;
+    short_replay.pop_back();
+    r = det_rt::verify_replay(base, short_replay);
+    CHECK(r.verdict == det_rt::ReplayVerdict::InsufficientEvidence);
+    CHECK(!r.has_mismatch);
+
+    // 空记录 -> 证据不足
+    auto holed = base;
+    holed[1].payload.clear();
+    r = det_rt::verify_replay(base, holed);
+    CHECK(r.verdict == det_rt::ReplayVerdict::InsufficientEvidence);
+
+    // 帧号错位但内容相同，也必须判不一致（帧号参与哈希）
+    auto shifted = base;
+    shifted[2].frame_id = 99;
+    r = det_rt::verify_replay(base, shifted);
+    CHECK(r.verdict == det_rt::ReplayVerdict::Refuted);
+}
+
+void test_latency_budget() {
+    // 两段：各自 P99 都是 100/200，但尖峰不在同一帧 -> 端到端 P99 远小于 300
+    const std::size_t n = 1000;
+    std::vector<std::uint64_t> a(n, 10), b(n, 10);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i % 100 == 5) a[i] = 100;   // 1% 的帧，A 段尖峰
+        if (i % 100 == 55) b[i] = 200;  // 1% 的帧，B 段尖峰（错开）
+    }
+    const std::vector<std::vector<std::uint64_t>> stages{a, b};
+    const auto true_p99 = det_rt::end_to_end_quantile(stages, 0.99);
+    const auto naive = det_rt::naive_sum_quantiles(stages, 0.99);
+    CHECK(naive > true_p99);            // 相加必然高估
+    CHECK(true_p99 <= 210);             // 端到端只有一帧同时踩到两边
+    CHECK(det_rt::end_to_end_quantile(stages, 0.5) == 20);  // 中位数就是两段中位数之和
+
+    // 预算分配：按热点帧的分解比例切
+    const auto alloc = det_rt::allocate_budget(stages, 0.99, 1000);
+    CHECK(alloc.per_stage_ns.size() == 2);
+    CHECK(alloc.feasible);
+    CHECK(alloc.sum_ns <= 1000);
+    CHECK(alloc.sum_ns > 900);  // 分配要几乎用满预算
+
+    // 目标低于下限（各段最小值之和 20）-> infeasible，退回下限
+    const auto tight = det_rt::allocate_budget(stages, 0.99, 5);
+    CHECK(!tight.feasible);
+    CHECK(tight.sum_ns <= 20);
+
+    // 长度不一致按最短截断，不猜
+    std::vector<std::uint64_t> shorter(n / 2, 10);
+    const std::vector<std::vector<std::uint64_t>> mixed{a, shorter};
+    CHECK(det_rt::end_to_end_quantile(mixed, 0.99) > 0);
+}
+
+void test_ab_test() {
+    // 两组完全相同 -> 不显著
+    std::vector<std::uint64_t> a;
+    std::vector<std::uint64_t> b;
+    for (std::uint64_t i = 0; i < 200; ++i) {
+        a.push_back(1000 + (i * 37) % 50);
+        b.push_back(1000 + (i * 37) % 50);
+    }
+    auto r = det_rt::ab_test(a, b);
+    CHECK(r.valid);
+    CHECK(!r.significant);
+    CHECK(r.ci_low <= 0.0 && r.ci_high >= 0.0);
+
+    // B 整体慢 20% -> 显著，且方向为正
+    for (auto& v : b) v = v * 12 / 10;
+    r = det_rt::ab_test(a, b);
+    CHECK(r.valid);
+    CHECK(r.significant);
+    CHECK(r.delta > 0.0);
+    CHECK(r.ci_low > 0.0);
+    CHECK(det_rt::relative_change_pct(r.delta, 1000.0) > 15.0);
+
+    // 确定性：同样的输入两次得到同样的区间
+    const auto r2 = det_rt::ab_test(a, b);
+    CHECK(r.ci_low == r2.ci_low && r.ci_high == r2.ci_high);
+
+    // 样本太少 -> invalid，不硬算
+    CHECK(!det_rt::ab_test({1}, {2}).valid);
+}
+
 void test_arena_alignment() {
     const std::vector<det_rt::TensorLifespan> mixed = {
         {1, 1U << 20, 0, 3, 4096},
@@ -554,6 +673,10 @@ int main() {
     RUN(test_kv_pool);
     RUN(test_kv_cow);
     RUN(test_graph_partition);
+    RUN(test_sha256);
+    RUN(test_replay_verify);
+    RUN(test_latency_budget);
+    RUN(test_ab_test);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
     RUN(test_roofline);
