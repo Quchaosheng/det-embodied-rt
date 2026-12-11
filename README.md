@@ -73,6 +73,38 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
+## 流水线重叠：首帧延迟和稳态周期是两件事
+
+`pipeline.hpp` 把阶段按资源归类（CPU / GPU / BUS），算出两个不同的数：
+
+- **首帧延迟** = 所有阶段串一遍（重叠不减少它）
+- **稳态周期** = 每个资源每帧工作量取最大（重叠只改善这个）
+
+实测（`test_pipeline`：采集 CPU 2ms → 推理 GPU 10ms → 控制 CPU 1ms）：
+
+```
+串行 13ms | 首帧 13ms | 稳态 10ms（GPU 是瓶颈）| CPU 侧只占 3ms
+→ 10ms 周期 = 100Hz；要求 1ms 节拍时直接判定跟不上
+```
+
+这条区分很重要：很多人拿"首帧延迟"去估吞吐，或者拿"稳态周期"去承诺首次响应。
+
+## 传输成本模型：把"搬一次要多久"变成两个可优化的数
+
+`transfer_model.hpp` 用最小二乘把实测点拟合成 `t = 固定开销 + 斜率 × bytes`：
+
+- **固定开销**靠减少搬运次数优化（合批、合并小张量）
+- **每字节成本**靠减少字节数优化（量化、零拷贝、dtype 收窄）
+
+两者优化手段完全不同，混在一起谈就只会说"传输很慢"。斜率还能反推出等效带宽
+（`1e-3 us/byte` = `1 GB/s`，测试里验算过）。
+
+## 引擎产物缓存：版本不匹配不是"慢一点"，是直接失败
+
+`engine_cache.hpp` 对应 TensorRT 的真实行为：序列化 engine 与 **模型、形状、TensorRT
+主版本、目标架构、精度** 强绑定，任一不符就必须重建——反序列化版本不匹配的 engine 会
+直接报错。判定做成 6 个枚举值而不是 bool，是为了日志能说清"为什么重建"。
+
 ## 准入控制：在超时之前降级
 
 `admission.hpp` 用历史分布预测"这次会不会赶不上"：P99 × 安全系数 × 队列深度，
@@ -216,6 +248,10 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/admission.hpp` | 准入控制：按历史 P99 预测会不会超期，提前降级而不是等超时 |
 | `include/det_rt/batching.hpp` | 连续批处理调度（FIFO / EDF），批内并行、批间串行 |
 | `include/det_rt/calibrate.hpp` | Roofline 自动标定：用实测点反推带宽/算力**下界**，不靠手填 spec |
+| `include/det_rt/ring_buffer.hpp` | SPSC 无锁环形队列（保留每条事件，满了拒收不覆盖） |
+| `include/det_rt/engine_cache.hpp` | 推理引擎产物复用判定：模型/形状/版本/架构/精度逐项比对 |
+| `include/det_rt/pipeline.hpp` | 流水线重叠分析：首帧延迟 ≠ 稳态周期，按资源算瓶颈 |
+| `include/det_rt/transfer_model.hpp` | 传输成本模型：最小二乘分离固定开销与每字节成本 |
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
@@ -227,7 +263,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 24 组不变量测试 |
+| `tests/test_core.cpp` | 29 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |

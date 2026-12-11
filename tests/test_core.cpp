@@ -19,6 +19,10 @@
 #include "det_rt/admission.hpp"
 #include "det_rt/batching.hpp"
 #include "det_rt/calibrate.hpp"
+#include "det_rt/engine_cache.hpp"
+#include "det_rt/pipeline.hpp"
+#include "det_rt/ring_buffer.hpp"
+#include "det_rt/transfer_model.hpp"
 #include "det_rt/graph_partition.hpp"
 #include "det_rt/latency_budget.hpp"
 #include "det_rt/replay_verify.hpp"
@@ -537,6 +541,153 @@ void test_calibrate() {
     CHECK(!det_rt::calibrate({{100, 100, 0.0}}).valid);
 }
 
+void test_spsc_ring() {
+    det_rt::SpscRing<std::uint64_t, 8> ring;  // 实际可用 7 格
+    CHECK(ring.empty());
+    CHECK(ring.capacity() == 7);
+
+    std::uint64_t v = 0;
+    CHECK(!ring.pop(v));  // 空队列
+
+    for (std::uint64_t i = 1; i <= 7; ++i) CHECK(ring.push(i));
+    CHECK(!ring.push(8));  // 满了就拒，不覆盖
+    CHECK(ring.size() == 7);
+
+    for (std::uint64_t i = 1; i <= 7; ++i) {
+        CHECK(ring.pop(v));
+        CHECK(v == i);  // 严格 FIFO
+    }
+    CHECK(ring.empty());
+
+    // 绕回：反复推满再弹空，验证掩码回绕正确
+    for (int round = 0; round < 5; ++round) {
+        for (std::uint64_t i = 0; i < 7; ++i) CHECK(ring.push(i));
+        for (std::uint64_t i = 0; i < 7; ++i) {
+            CHECK(ring.pop(v));
+            CHECK(v == i);
+        }
+    }
+}
+
+void test_spsc_ring_threads() {
+    det_rt::SpscRing<std::uint64_t, 1024> ring;
+    constexpr std::uint64_t kCount = 100000;
+    std::atomic<bool> done{false};
+
+    std::thread producer([&] {
+        for (std::uint64_t i = 1; i <= kCount;) {
+            if (ring.push(i)) ++i;  // 满则重试，不丢
+        }
+        done.store(true, std::memory_order_release);
+    });
+
+    std::uint64_t last = 0;
+    std::uint64_t got = 0;
+    bool ordered = true;
+    std::uint64_t v = 0;
+    while (!done.load(std::memory_order_acquire) || !ring.empty()) {
+        if (ring.pop(v)) {
+            if (v != last + 1) ordered = false;  // 无丢失、无乱序
+            last = v;
+            ++got;
+        }
+    }
+    producer.join();
+    CHECK(ordered);
+    CHECK(got == kCount);
+    CHECK(last == kCount);
+}
+
+void test_engine_cache() {
+    det_rt::EngineCache cache(2);
+    const det_rt::EngineKey a{0xAAA, 0x111, 10, 1, 1};
+    CHECK(cache.lookup(a) == det_rt::CacheDecision::MissModel);  // 空缓存
+
+    cache.insert(a);
+    CHECK(cache.lookup(a) == det_rt::CacheDecision::Hit);
+
+    // 逐字段变化，各自对应一个原因
+    auto b = a;
+    b.model_hash = 0xBBB;
+    CHECK(cache.lookup(b) == det_rt::CacheDecision::MissModel);
+    b = a;
+    b.arch = 0;
+    CHECK(cache.lookup(b) == det_rt::CacheDecision::MissArch);
+    b = a;
+    b.trt_major = 9;
+    CHECK(cache.lookup(b) == det_rt::CacheDecision::MissRuntimeVersion);
+    b = a;
+    b.shape_hash = 0x222;
+    CHECK(cache.lookup(b) == det_rt::CacheDecision::MissShape);
+    b = a;
+    b.precision = 2;
+    CHECK(cache.lookup(b) == det_rt::CacheDecision::MissPrecision);
+
+    // 容量 2：插第三个触发 LRU 淘汰
+    cache.insert({0xCCC, 0x333, 10, 1, 1});
+    cache.insert({0xDDD, 0x444, 10, 1, 1});
+    CHECK(cache.size() == 2);
+    CHECK(cache.evictions() == 1);
+
+    // 容量 0：什么都不存，也不崩
+    det_rt::EngineCache zero(0);
+    zero.insert(a);
+    CHECK(zero.size() == 0);
+    CHECK(zero.lookup(a) == det_rt::CacheDecision::MissModel);
+}
+
+void test_pipeline() {
+    // 采集(CPU 2ms) -> 推理(GPU 10ms) -> 控制(CPU 1ms)
+    const std::vector<det_rt::Stage> stages = {
+        {"capture", 2000000, det_rt::Resource::Cpu},
+        {"infer", 10000000, det_rt::Resource::Gpu},
+        {"control", 1000000, det_rt::Resource::Cpu},
+    };
+    const auto r = det_rt::analyze_pipeline(stages);
+    CHECK(r.valid);
+    CHECK(r.serial_ns == 13000000);
+    CHECK(r.first_output_ns == 13000000);  // 首帧不能靠重叠省
+    CHECK(r.per_resource_ns[0] == 3000000);  // CPU 上 2+1
+    CHECK(r.per_resource_ns[1] == 10000000);  // GPU 上 10
+    CHECK(r.steady_period_ns == 10000000);   // 稳态由 GPU 决定
+    CHECK(r.overlap_helps);
+    // 10ms 周期 -> 100Hz；要求 1ms 节拍时跟不上
+    CHECK_NEAR(det_rt::max_rate_hz(r, 10000000), 100.0, 0.01);
+    CHECK(det_rt::max_rate_hz(r, 1000000) == 0.0);
+
+    // 全部同资源：重叠无效
+    const std::vector<det_rt::Stage> serial = {
+        {"a", 1000000, det_rt::Resource::Cpu},
+        {"b", 2000000, det_rt::Resource::Cpu},
+    };
+    const auto s = det_rt::analyze_pipeline(serial);
+    CHECK(!s.overlap_helps);
+    CHECK(s.steady_period_ns == s.serial_ns);
+
+    CHECK(!det_rt::analyze_pipeline({}).valid);
+}
+
+void test_transfer_model() {
+    // 合成数据：固定 5us + 1e-3 us/byte（即 1 GB/s 等效带宽... 实际 1e-3us/B = 1GB/s）
+    std::vector<det_rt::TransferSample> samples;
+    for (std::uint64_t bytes : {1ULL << 20, 1ULL << 24, 1ULL << 26}) {
+        samples.push_back({bytes, 5.0 + 1e-3 * static_cast<double>(bytes)});
+    }
+    const auto m = det_rt::fit_transfer(samples);
+    CHECK(m.valid);
+    CHECK_NEAR(m.fixed_us, 5.0, 1e-6);
+    CHECK_NEAR(m.per_byte_us, 1e-3, 1e-9);
+    CHECK(m.max_residual_us < 1e-6);
+    CHECK(m.samples == 3);
+    // 1e-3 us/B -> 1e6 B/s 换算... 直接验算：1e-3 * 1e9 = 1e6 us 搬 1GB
+    CHECK_NEAR(det_rt::predict_transfer_us(m, 1ULL << 30), 5.0 + 1e-3 * 1073741824.0, 1.0);
+
+    // 样本不足 / 所有字节数相同 -> invalid，不编斜率
+    CHECK(!det_rt::fit_transfer({{1, 1.0}}).valid);
+    CHECK(!det_rt::fit_transfer({{100, 1.0}, {100, 2.0}}).valid);
+    CHECK(det_rt::predict_transfer_us({}, 1000) == 0.0);
+}
+
 void test_arena_alignment() {
     const std::vector<det_rt::TensorLifespan> mixed = {
         {1, 1U << 20, 0, 3, 4096},
@@ -781,6 +932,11 @@ int main() {
     RUN(test_admission);
     RUN(test_batching);
     RUN(test_calibrate);
+    RUN(test_spsc_ring);
+    RUN(test_spsc_ring_threads);
+    RUN(test_engine_cache);
+    RUN(test_pipeline);
+    RUN(test_transfer_model);
     RUN(test_arena_alignment);
     RUN(test_jerk_feedforward);
     RUN(test_roofline);
