@@ -28,8 +28,8 @@
 
 ## 6. 已知上限（写在这里，避免面试被问穿）
 
-- `plan_static_arena` 的贪心解比最优解差几个百分点。
-- `PrefixKvPool::lookup` 是线性探测，槽位超过 4096 需要换哈希表。
-- `JerkLimiter` 是二阶跟踪 + 加速度变化率钳制，不是时间最优（Ruckig 那种闭式解）；优点是零依赖、零分配、行为可预测。
+- `plan_static_arena` 是 best-fit 贪心，不是最优解（区间图着色 NP-hard），差几个百分点；也不支持 in-place 别名（两张张量共享同一块内存）。
+- `PagedKvPool` 的前缀索引是线性扫（块数上百以内够用），上千块要换哈希；共享前缀块只读，写新 token 前必须显式分配新块（没有 copy-on-write）。
+- `JerkLimiter` 是二阶跟踪 + 加速度变化率钳制，带速度前馈但**不是时间最优**（Ruckig 那种闭式解）；优点是零依赖、零分配、行为可预测。
 - `sm_partition.hpp` 的 Green Contexts 路径未在本机编译过。
 - 稳态零分配只覆盖 `operator new`；`malloc` 直调要靠 `LD_PRELOAD` 变体（未包含）。

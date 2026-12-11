@@ -14,6 +14,7 @@ struct TensorLifespan {
     std::size_t bytes{};
     std::uint32_t birth_step{};
     std::uint32_t death_step{};
+    std::size_t alignment{0};  // 0 = 用规划器的默认对齐；必须 2 的幂
 };
 
 struct Placement {
@@ -45,13 +46,20 @@ constexpr bool lifetimes_overlap(const TensorLifespan& a, const TensorLifespan& 
     return std::max(a.birth_step, b.birth_step) <= std::min(a.death_step, b.death_step);
 }
 
-// 启动期一次性求解：按尺寸降序做区间图着色，每次取最低可容纳地址。
-// 只与"时间上重叠"的张量互斥，因此天然保证任意时刻活着的张量地址不冲突。
-inline ArenaPlan plan_static_arena(std::span<const TensorLifespan> tensors, std::size_t alignment = 256) {
+// 启动期一次性求解：按尺寸降序做区间图着色，每次在可行空隙里选浪费最小的（best-fit）。
+// 每个张量可以有自己的对齐要求（TensorRT 里有的张量要 256B、有的要 4KB）。
+// 只与"时间上重叠"的张量互斥，因此任意时刻活着的张量地址不冲突。
+inline ArenaPlan plan_static_arena(std::span<const TensorLifespan> tensors,
+                                   std::size_t default_alignment = 256) {
     ArenaPlan plan;
-    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return plan;  // 只接受 2 的幂
+    if (default_alignment == 0 || (default_alignment & (default_alignment - 1)) != 0) return plan;
+
     std::vector<TensorLifespan> order(tensors.begin(), tensors.end());
-    for (const auto& t : order) plan.naive_bytes += align_up(t.bytes, alignment);
+    for (auto& t : order) {
+        if (t.alignment == 0) t.alignment = default_alignment;
+        if ((t.alignment & (t.alignment - 1)) != 0) return plan;  // 非 2 的幂直接拒绝
+        plan.naive_bytes += align_up(t.bytes, t.alignment);
+    }
     std::sort(order.begin(), order.end(), [](const TensorLifespan& a, const TensorLifespan& b) {
         if (a.bytes != b.bytes) return a.bytes > b.bytes;
         return a.id < b.id;  // 同尺寸时固定顺序，保证规划可复现
@@ -60,22 +68,34 @@ inline ArenaPlan plan_static_arena(std::span<const TensorLifespan> tensors, std:
     std::vector<std::pair<std::size_t, std::size_t>> busy;
     busy.reserve(order.size());
     for (const auto& t : order) {
-        const std::size_t need = align_up(t.bytes, alignment);
+        const std::size_t need = align_up(t.bytes, t.alignment);
         busy.clear();
         for (const auto& p : plan.placements) {
-            if (lifetimes_overlap(t, TensorLifespan{p.id, p.bytes, p.birth_step, p.death_step})) {
+            if (lifetimes_overlap(t, TensorLifespan{p.id, p.bytes, p.birth_step, p.death_step, 0})) {
                 busy.emplace_back(p.offset, p.offset + p.bytes);
             }
         }
         std::sort(busy.begin(), busy.end());
 
-        std::size_t offset = 0;
+        std::size_t prev_end = 0;
+        std::size_t best_offset = static_cast<std::size_t>(-1);
+        std::size_t best_slack = static_cast<std::size_t>(-1);
         for (const auto& range : busy) {
-            if (offset + need <= range.first) break;  // 落在空隙里
-            if (range.second > offset) offset = align_up(range.second, alignment);
+            const std::size_t cand = align_up(prev_end, t.alignment);
+            if (cand + need <= range.first) {
+                const std::size_t slack = range.first - (cand + need);
+                if (slack < best_slack) {
+                    best_slack = slack;
+                    best_offset = cand;
+                }
+            }
+            if (range.second > prev_end) prev_end = range.second;
         }
-        plan.placements.push_back({t.id, offset, need, t.birth_step, t.death_step});
-        plan.arena_bytes = std::max(plan.arena_bytes, offset + need);
+        if (best_offset == static_cast<std::size_t>(-1)) {
+            best_offset = align_up(prev_end, t.alignment);  // 没有合适空隙，放到末尾
+        }
+        plan.placements.push_back({t.id, best_offset, need, t.birth_step, t.death_step});
+        plan.arena_bytes = std::max(plan.arena_bytes, best_offset + need);
     }
     return plan;
 }

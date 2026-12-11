@@ -21,8 +21,25 @@ public:
         a_ = 0.0;
     }
 
+    // 带前瞻的版本：next_target 是动作块里的下一拍目标，用它的差分做速度前馈，
+    // 跟踪斜坡时能把稳态滞后压掉一大截（不改任何限幅逻辑）。
+    bool step(double target, double next_target, double dt, const MotionLimits& lim, double& out) noexcept {
+        if (!std::isfinite(next_target) || dt <= 0.0) return step(target, dt, lim, out);
+        const double v_ff = std::clamp((next_target - target) / dt, -lim.vmax, lim.vmax);
+        return advance(target, v_ff, dt, lim, out);
+    }
+
     // 返回 false 表示输入非法或状态发散，调用方必须转入阻尼刹停
     bool step(double target, double dt, const MotionLimits& lim, double& out) noexcept {
+        return advance(target, 0.0, dt, lim, out);
+    }
+
+    double position() const noexcept { return q_; }
+    double velocity() const noexcept { return v_; }
+    double acceleration() const noexcept { return a_; }
+
+private:
+    bool advance(double target, double v_ff, double dt, const MotionLimits& lim, double& out) noexcept {
         if (!std::isfinite(target) || !std::isfinite(dt) || dt <= 0.0 || lim.vmax <= 0.0 ||
             lim.amax <= 0.0 || lim.jmax <= 0.0) {
             return false;
@@ -30,7 +47,7 @@ public:
 
         // 临界阻尼跟踪增益由限值反推，避免每个机型手调 kp/kd
         const double omega = lim.amax / lim.vmax;
-        const double a_des = omega * omega * (target - q_) - 2.0 * omega * v_;
+        const double a_des = omega * omega * (target - q_) + 2.0 * omega * (v_ff - v_);
 
         const double da_max = lim.jmax * dt;
         const double a_cmd = std::clamp(a_des, a_ - da_max, a_ + da_max);
@@ -50,11 +67,6 @@ public:
         return true;
     }
 
-    double position() const noexcept { return q_; }
-    double velocity() const noexcept { return v_; }
-    double acceleration() const noexcept { return a_; }
-
-private:
     double q_{0.0};
     double v_{0.0};
     double a_{0.0};

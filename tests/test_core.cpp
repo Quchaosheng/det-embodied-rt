@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -192,19 +193,104 @@ void test_rtc_controller() {
 }
 
 void test_kv_pool() {
-    det_rt::PrefixKvPool pool(4, 16, 64);
-    CHECK(pool.bytes_per_slot() == 1024);
-    CHECK(pool.slot_data(0) != pool.slot_data(1));
+    det_rt::PagedKvPool pool(8, 16, 64);  // 8 块 × 1KiB
+    CHECK(pool.block_count() == 8);
+    CHECK(pool.block_bytes() == 1024);
+    CHECK(pool.free_blocks() == 8);
+    CHECK(pool.block_data(0) != pool.block_data(1));
 
-    CHECK(!pool.lookup(7));
-    pool.insert(7);
-    CHECK(pool.lookup(7));
-    CHECK(pool.hits() == 1);
+    const std::uint32_t a = pool.acquire(0xAA);
+    CHECK(a != det_rt::PagedKvPool::kInvalid);
+    CHECK(pool.refcount(a) == 1);
     CHECK(pool.misses() == 1);
 
-    for (std::uint64_t k = 8; k < 20; ++k) pool.insert(k);
-    CHECK(pool.evictions() > 0);
-    CHECK(!pool.lookup(7));  // 4 槽 LRU：7 最久未用，已被淘汰
+    const std::uint32_t b = pool.acquire(0xAA);  // 同一前缀 → 共享同一块
+    CHECK(b == a);
+    CHECK(pool.refcount(a) == 2);
+    CHECK(pool.hits() == 1);
+    CHECK(pool.free_blocks() == 7);
+
+    CHECK(pool.release(b));
+    CHECK(pool.refcount(a) == 1);
+    CHECK(pool.release(a));
+    CHECK(pool.refcount(a) == 0);
+    CHECK(pool.cached_blocks() == 1);  // 归零后进缓存，不直接回收
+    CHECK(pool.free_blocks() == 7);
+
+    const std::uint32_t c = pool.acquire(0xAA);  // 仍可命中缓存块
+    CHECK(c == a);
+    CHECK(pool.release(c));
+
+    // 7 个空闲块全占掉，第 8 次必须淘汰一个 Cached 块
+    for (std::uint64_t i = 0; i < 7; ++i) {
+        CHECK(pool.acquire(0x100 + i) != det_rt::PagedKvPool::kInvalid);
+    }
+    CHECK(pool.free_blocks() == 0);
+    CHECK(pool.acquire(0x200) != det_rt::PagedKvPool::kInvalid);
+    CHECK(pool.evictions() >= 1);
+}
+
+void test_arena_alignment() {
+    const std::vector<det_rt::TensorLifespan> mixed = {
+        {1, 1U << 20, 0, 3, 4096},
+        {2, 1U << 20, 0, 3, 256},
+        {3, 1U << 20, 2, 5, 4096},
+        {4, 1U << 20, 4, 6, 0},  // 0 = 用默认对齐
+    };
+    const auto plan = det_rt::plan_static_arena(mixed);
+    CHECK(plan.placements.size() == mixed.size());
+    for (const auto& p : plan.placements) {
+        const auto it = std::find_if(mixed.begin(), mixed.end(),
+                                     [&](const det_rt::TensorLifespan& t) { return t.id == p.id; });
+        const std::size_t want = it->alignment == 0 ? 256 : it->alignment;
+        CHECK(p.offset % want == 0);
+    }
+    // 时间重叠的两张张量依然不能共用地址
+    for (std::size_t i = 0; i < plan.placements.size(); ++i) {
+        for (std::size_t j = i + 1; j < plan.placements.size(); ++j) {
+            const auto& x = plan.placements[i];
+            const auto& y = plan.placements[j];
+            const bool time_overlap = det_rt::lifetimes_overlap(
+                {x.id, x.bytes, x.birth_step, x.death_step, 0}, {y.id, y.bytes, y.birth_step, y.death_step, 0});
+            const bool mem_overlap =
+                std::max(x.offset, y.offset) < std::min(x.offset + x.bytes, y.offset + y.bytes);
+            CHECK(!(time_overlap && mem_overlap));
+        }
+    }
+    // 单个张量的对齐不是 2 的幂 → 整单拒绝
+    const std::vector<det_rt::TensorLifespan> bad = {{1, 1024, 0, 1, 100}};
+    CHECK(det_rt::plan_static_arena(bad).placements.empty());
+}
+
+void test_jerk_feedforward() {
+    const det_rt::MotionLimits limits{1.0, 5.0, 50.0};
+    const double dt = 1.0 / 1000.0;
+    double lag_plain = 0.0;
+    double lag_ff = 0.0;
+
+    {
+        det_rt::JerkLimiter limiter;
+        limiter.reset(0.0);
+        double out = 0.0;
+        for (int i = 0; i < 3000; ++i) {
+            const double target = 0.5 * static_cast<double>(i) * dt;  // 0.5 rad/s 斜坡
+            limiter.step(target, dt, limits, out);
+            if (i == 2999) lag_plain = std::fabs(target - limiter.position());
+        }
+    }
+    {
+        det_rt::JerkLimiter limiter;
+        limiter.reset(0.0);
+        double out = 0.0;
+        for (int i = 0; i < 3000; ++i) {
+            const double target = 0.5 * static_cast<double>(i) * dt;
+            const double next = 0.5 * static_cast<double>(i + 1) * dt;
+            limiter.step(target, next, dt, limits, out);
+            if (i == 2999) lag_ff = std::fabs(target - limiter.position());
+        }
+    }
+    CHECK(lag_ff < lag_plain);        // 前馈必须真的减少滞后
+    CHECK(lag_ff < 0.02);             // 斜坡上稳态滞后应接近 0
 }
 
 void test_safety_fsm() {
@@ -242,7 +328,7 @@ void test_histogram() {
 
 void test_zero_alloc_steady_state() {
     auto hist = std::make_unique<det_rt::FixedHistogram<(1U << 16)>>();
-    auto pool = std::make_unique<det_rt::PrefixKvPool>(64, 16, 64);
+    auto pool = std::make_unique<det_rt::PagedKvPool>(64, 16, 64);
     auto rtc = std::make_unique<Rtc>();
     std::array<float, 14> out{};
 
@@ -259,7 +345,8 @@ void test_zero_alloc_steady_state() {
         rtc->publish(chunk);
         rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
         hist->record(static_cast<std::uint64_t>(i));
-        pool->lookup(static_cast<std::uint64_t>(i % 32));
+        const auto warm = pool->acquire(static_cast<std::uint64_t>(i % 32));
+        if (warm != det_rt::PagedKvPool::kInvalid) pool->release(warm);
     }
 
     det_rt::malloc_guard::reset();
@@ -269,7 +356,8 @@ void test_zero_alloc_steady_state() {
         rtc->publish(chunk);
         rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
         hist->record(static_cast<std::uint64_t>(i));
-        pool->lookup(static_cast<std::uint64_t>(i % 64));
+        const auto blk = pool->acquire(static_cast<std::uint64_t>(i % 64));
+        if (blk != det_rt::PagedKvPool::kInvalid) pool->release(blk);
     }
     det_rt::malloc_guard::unlock();
 
@@ -294,6 +382,8 @@ int main() {
     RUN(test_jerk_limiter);
     RUN(test_rtc_controller);
     RUN(test_kv_pool);
+    RUN(test_arena_alignment);
+    RUN(test_jerk_feedforward);
     RUN(test_safety_fsm);
     RUN(test_histogram);
     RUN(test_zero_alloc_steady_state);

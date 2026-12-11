@@ -69,6 +69,9 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 四态看门狗只升不降 | `test_safety_fsm`：只能显式 `acknowledge()` 退出急停锁存 |
 | 三阶包络不越界 | `test_jerk_limiter`：3000 拍内 \|Δa\| ≤ jmax·dt、\|a\| ≤ amax、\|v\| ≤ vmax |
 | 分位数精确 | `test_histogram`：1..1000 的 P50/P99/P99.9 = 501/991/1000 |
+| 每个张量用自己的对齐 | `test_arena_alignment`：4096 / 256 / 默认三种混排，偏移都落在各自边界 |
+| 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
+| 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
 
 ## 本机实测（macOS 27 / Apple M5，**不是 Orin 数据**）
 
@@ -76,16 +79,16 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 
 ```
 [arena ] tensors=64  naive=1152.0 MiB  arena=192.0 MiB  compression=83.3%
-[rtc   ] 60000 ticks @1kHz  avg=67.0 ns/tick  最差 1000 拍批均=143.9 ns/tick
+[rtc   ] 60000 ticks @1kHz  avg=67.0 ns/tick  最差 1000 拍批均=108.3 ns/tick
 [rtc   ] 跨块切换单拍最大指令跳变=0.001827 rad（8 拍余弦窗口）
-[triple] 1000000 publish+consume  2.0 ns/op
-[kv    ] 1000000 lookups  9.7 ns/op  hit=100.0%  evictions=0  pool=1024 KiB
+[triple] 1000000 publish+consume  2.2 ns/op
+[kv    ] 1000000 acquire/release  11.9 ns/op  hit=100.0%  evict=0  cached=48  free=16
 [jerk  ] max|da/dt|=56.89 (限 60)  max|a|=4.00 (限 8)  max|v|=1.50 (限 1.5)
-[rtc   ] 稳态单拍（无新块）=5.6 ns/tick
+[rtc   ] 稳态单拍（无新块）=5.8 ns/tick
 [alloc ] 稳态 200,000 拍  operator new=0  违例=0
 ```
 
-读法：**稳态单拍 5.6–7.8 ns** 是纯控制路径；**avg 67–122 ns/tick** 里混了每 33 拍一次的 2.8KB 动作块拷贝（换块那拍会冲掉 L1，把后续几拍一起拖慢），也受本机负载影响。这两个数一起看才有意义，别单独引用 avg。
+读法：**稳态单拍 5.5–5.8 ns** 是纯控制路径；**avg 61–67 ns/tick** 里混了每 33 拍一次的 2.8KB 动作块拷贝（换块那拍会冲掉 L1，把后续几拍一起拖慢）。机器忙的时候这两个数都会往上走（实测到过 8 / 120），所以别单独引用 avg。
 
 ## 构建
 
@@ -121,7 +124,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/histogram.hpp` | 固定窗口精确分位数 |
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 10 组不变量测试 |
+| `tests/test_core.cpp` | 12 组不变量测试 |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |

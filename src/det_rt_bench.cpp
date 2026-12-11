@@ -117,20 +117,26 @@ int main() {
     std::printf("[triple] %d publish+consume  %.1f ns/op  (sink=%llu)\n", kIters,
                 static_cast<double>(tb1 - tb0) / kIters, static_cast<unsigned long long>(sink));
 
-    // 4) Prefix-KV 复用池：48 个系统/任务前缀打 64 槽（每槽 16KiB）
-    det_rt::PrefixKvPool pool(64, 256, 64);
+    // 4) Prefix-KV 池：48 个前缀打 64 块，命中即共享块
+    det_rt::PagedKvPool pool(64, 256, 64);
+    std::uint64_t oom = 0;
     const std::uint64_t kb0 = now_ns();
     for (int i = 0; i < kIters; ++i) {
         const std::uint64_t key = static_cast<std::uint64_t>(i % 48);
-        if (!pool.lookup(key)) pool.insert(key);
+        const std::uint32_t block = pool.acquire(key);
+        if (block == det_rt::PagedKvPool::kInvalid) {
+            ++oom;
+            continue;
+        }
+        pool.release(block);
     }
     const std::uint64_t kb1 = now_ns();
     const double hit_rate =
         100.0 * static_cast<double>(pool.hits()) / static_cast<double>(pool.hits() + pool.misses());
-    std::printf("[kv    ] %d lookups  %.1f ns/op  hit=%.1f%%  evictions=%llu  pool=%.0f KiB\n", kIters,
-                static_cast<double>(kb1 - kb0) / kIters, hit_rate,
-                static_cast<unsigned long long>(pool.evictions()),
-                static_cast<double>(pool.capacity() * pool.bytes_per_slot()) / 1024.0);
+    std::printf("[kv    ] %d acquire/release  %.1f ns/op  hit=%.1f%%  evict=%llu  cached=%zu  free=%zu\n",
+                kIters, static_cast<double>(kb1 - kb0) / kIters, hit_rate,
+                static_cast<unsigned long long>(pool.evictions()), pool.cached_blocks(), pool.free_blocks());
+    if (oom != 0) std::printf("[kv    ] WARN: %llu 次 OOM\n", static_cast<unsigned long long>(oom));
 
     // 5) 三阶限幅器：正弦跟踪下的包络实测
     det_rt::JerkLimiter limiter;
