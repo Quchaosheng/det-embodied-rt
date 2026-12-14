@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// UMA 带宽争抢实测：本机（Apple M5）和 Jetson Orin 是同一类架构——CPU 与 GPU 共享
-// 同一块 LPDDR，带宽是全机共享资源。所以"推理打满带宽，控制环尾延迟飙升"这件事
-// 在 Mac 上就能真测，不需要 Orin。
+// UMA 带宽争抢实测：本机（Linux x86_64 或 Apple M5）与 Jetson Orin 同属统一内存架构——
+// CPU 与 GPU 共享同一块 LPDDR，带宽是全机共享资源。所以"推理打满带宽，控制环尾延迟
+// 飙升"这件事在普通笔记本上就能看到量级，不需要 Orin（但干净对照仍需 Linux + 频率钉死）。
 //
 // 测两件事：
 //   1) 单线程 / 多线程可达到的内存带宽（STREAM 风格 read+write）
@@ -183,8 +183,13 @@ int main(int argc, char** argv) {
     const std::size_t work_elems = static_cast<std::size_t>(work_kib) * 1024 / sizeof(double);
     init_workload(work_elems);
     std::printf("\n[尾延迟] 1kHz 控制线程（工作集 %d KiB）\n", work_kib);
+#if defined(__linux__)
+    std::printf("  注意：这是普通 Linux 进程（非 PREEMPT_RT、未钉频）的唤醒偏差，受调度器与\n"
+                "  DVFS 影响，只作参考；干净对照需要隔离负载并把频率钉在 performance。\n");
+#else
     std::printf("  注意：macOS 的唤醒抖动受调度器噪声主导，同一台机器重复跑能差一个量级；\n"
                 "  这一节只作参考，可复现的结论要看 Linux + PREEMPT_RT 上的数据。\n");
+#endif
     const JitterResult idle = measure_control_loop(seconds, work_elems, 4);
     print_jitter("空载", idle);
 
@@ -265,17 +270,29 @@ int main(int argc, char** argv) {
     std::printf("\n[结论]\n");
     std::printf("  控制线程固定工作量（%d KiB 工作集）：空载 %.1f us -> 挤压 %.1f us（%.2fx）\n",
                 work_kib, idle.work_p50_us, loaded.work_p50_us, work_ratio);
+#if defined(__linux__)
+    std::printf("  唤醒延迟 P99.9：空载 %.1f us -> 挤压 %.1f us（普通 Linux 调度噪声，仅供参考）\n",
+                idle.p999_us, loaded.p999_us);
+#else
     std::printf("  唤醒延迟 P99.9：空载 %.1f us -> 挤压 %.1f us（macOS 噪声大，仅供参考）\n",
                 idle.p999_us, loaded.p999_us);
+#endif
     if (work_ratio > 1.05) {
         std::printf("  => 工作集被挤出缓存 + 总线饱和，控制线程自己的计算慢了 %.0f%%。\n"
                     "     这是纯 CPU 侧就能看到的争抢效应，不需要 GPU 也能复现。\n",
                     (work_ratio - 1.0) * 100.0);
     } else if (work_ratio < 0.95) {
+#if defined(__linux__)
+        std::printf("  => 挤压下反而更快（%.0f%%）：这台机器在被压满时升频，DVFS 的收益盖过了\n"
+                    "     带宽争抢的损失。这一节在普通 Linux 进程里也隔离不出纯粹争抢效应，\n"
+                    "     干净对照需要钉住频率并在隔离环境复跑。\n",
+                    (1.0 - work_ratio) * 100.0);
+#else
         std::printf("  => 挤压下反而更快（%.0f%%）：这台机器在被压满时升频，DVFS 的收益盖过了\n"
                     "     带宽争抢的损失。所以这一节在 macOS 上无法隔离出纯粹的争抢效应，\n"
                     "     想拿到干净的对照数据必须上 Linux 并把频率钉死（cpupower frequency-set -g performance）。\n",
                     (1.0 - work_ratio) * 100.0);
+#endif
     } else {
         std::printf("  => 计算耗时基本不变（%.0f KiB 工作集没被挤出）。\n", static_cast<double>(work_kib));
     }

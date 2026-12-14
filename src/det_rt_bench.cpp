@@ -63,6 +63,11 @@ int main() {
     std::array<float, 14> out{};
     Rtc::Chunk chunk{};
     chunk.generation = 1;
+    chunk.source_frame_id = 0;
+    chunk.start_ns = 0;
+    chunk.step_period_ns = kPeriodNs;  // 1kHz 策略：每步 1ms，50 步覆盖 50ms
+    chunk.steps = 50;
+    chunk.infer_start_ns = 0;
     chunk.ready_ns = 0;  // 首块立即就绪，把控制环点亮
     fill_chunk(chunk, 0);
     rtc.publish(chunk);
@@ -77,6 +82,8 @@ int main() {
     for (int i = 0; i < kTicks; ++i) {
         if (i > 0 && i % kChunkTicks == 0) {
             chunk.generation = static_cast<std::uint64_t>(i / kChunkTicks + 1);
+            chunk.source_frame_id = static_cast<std::uint64_t>(i / kChunkTicks);
+            chunk.start_ns = static_cast<std::uint64_t>(i) * kPeriodNs;
             chunk.infer_start_ns = static_cast<std::uint64_t>(i) * kPeriodNs;
             chunk.ready_ns = chunk.infer_start_ns + 10ULL * kPeriodNs;
             fill_chunk(chunk, i);
@@ -84,7 +91,7 @@ int main() {
         }
         const std::uint64_t now = static_cast<std::uint64_t>(i) * kPeriodNs;
         if (i % kBatch == 0) t0 = now_ns();
-        ok = rtc.tick(now, kPeriodNs, 50ULL * kPeriodNs, out) && ok;
+        ok = rtc.tick(now, kPeriodNs, 0, out) && ok;
         if ((i + 1) % kBatch == 0) {
             const std::uint64_t dt = now_ns() - t0;
             total_ns += dt;
@@ -97,11 +104,25 @@ int main() {
         std::printf("[rtc   ] FAILED: 控制环出现 fail-closed\n");
         return 1;
     }
+    const auto& rtc_stats = rtc.stats();
+    if (rtc_stats.expected_returns != static_cast<std::uint64_t>(kTicks) ||
+        rtc_stats.actual_returns != static_cast<std::uint64_t>(kTicks)) {
+        std::printf("[rtc   ] FAILED: expected=%llu actual=%llu，持续供给也出现 fail-closed\n",
+                    static_cast<unsigned long long>(rtc_stats.expected_returns),
+                    static_cast<unsigned long long>(rtc_stats.actual_returns));
+        return 1;
+    }
     std::printf("[rtc   ] %d ticks @1kHz  avg=%.1f ns/tick  最差 1000 拍批均=%.1f ns/tick\n", kTicks,
                 static_cast<double>(total_ns) / kTicks,
                 static_cast<double>(worst_batch_ns) / kBatch);
     std::printf("[rtc   ] 跨块切换单拍最大指令跳变=%.6f rad（8 拍余弦窗口）\n",
                 static_cast<double>(max_step));
+    std::printf("[rtc   ] expected=%llu actual=%llu 接受=%llu 拒收=0 末代次=%llu 最大信息年龄=%.1f ms\n",
+                static_cast<unsigned long long>(rtc_stats.expected_returns),
+                static_cast<unsigned long long>(rtc_stats.actual_returns),
+                static_cast<unsigned long long>(rtc_stats.chunks_accepted),
+                static_cast<unsigned long long>(rtc_stats.last_generation),
+                static_cast<double>(rtc_stats.max_age_ns) / 1e6);
 
     // 3) Wait-Free 三缓冲：publish + consume 往返
     det_rt::WaitFreeTripleBuffer<std::uint64_t> buf;
@@ -157,21 +178,44 @@ int main() {
     std::printf("[jerk  ] max|da/dt|=%.2f (限 %.0f)  max|a|=%.2f (限 %.0f)  max|v|=%.2f (限 %.1f)\n",
                 max_da_dt, limits.jmax, max_a, limits.amax, max_v, limits.vmax);
 
-    // 6) 稳态零分配：20 万拍控制环
+    // 6) 稳态零分配：20 万拍控制环，持续供给（每 33 拍一块，块覆盖 50ms）
+    //    旧口径"一块无限复用"不再成立：新契约下末步到期即过期，所以这里按真实供给节奏发块。
+    Rtc steady_rtc;
     Rtc::Chunk steady{};
+    steady.generation = 1;
+    steady.source_frame_id = 0;
+    steady.start_ns = 0;
+    steady.step_period_ns = kPeriodNs;
+    steady.steps = 50;
+    steady.infer_start_ns = 0;
     steady.ready_ns = 0;
-    rtc.publish(steady);
+    fill_chunk(steady, 0);
+    steady_rtc.publish(steady);
+    std::uint64_t steady_returns = 0;
     det_rt::malloc_guard::reset();
     det_rt::malloc_guard::lock();
     const std::uint64_t s0 = now_ns();
     for (int i = 0; i < 200000; ++i) {
-        ok = rtc.tick(static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, ~0ULL / 2ULL, out) && ok;
+        if (i > 0 && i % kChunkTicks == 0) {
+            steady.generation = static_cast<std::uint64_t>(i / kChunkTicks + 1);
+            steady.source_frame_id = static_cast<std::uint64_t>(i / kChunkTicks);
+            steady.start_ns = static_cast<std::uint64_t>(i) * kPeriodNs;
+            steady.infer_start_ns = steady.start_ns;
+            steady.ready_ns = steady.start_ns;
+            fill_chunk(steady, i);
+            steady_rtc.publish(steady);
+        }
+        ok = steady_rtc.tick(static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 0, out) && ok;
+        if (ok) ++steady_returns;
     }
     const std::uint64_t s1 = now_ns();
     det_rt::malloc_guard::unlock();
-    std::printf("[rtc   ] 稳态单拍（无新块）=%.1f ns/tick\n", static_cast<double>(s1 - s0) / 200000.0);
-    std::printf("[alloc ] 稳态 200,000 拍  operator new=%llu  违例=%llu\n",
+    std::printf("[rtc   ] 稳态单拍（持续供给，每 33 拍一块）=%.1f ns/tick\n",
+                static_cast<double>(s1 - s0) / 200000.0);
+    std::printf("[alloc ] 稳态有效路径 200,000 拍 实际返回=%llu  expected=%llu  operator new=%llu  违例=%llu\n",
+                static_cast<unsigned long long>(steady_returns),
+                static_cast<unsigned long long>(steady_rtc.stats().expected_returns),
                 static_cast<unsigned long long>(det_rt::malloc_guard::allocations()),
                 static_cast<unsigned long long>(det_rt::malloc_guard::violations()));
-    return ok && det_rt::malloc_guard::violations() == 0 ? 0 : 1;
+    return ok && steady_returns == 200000 && det_rt::malloc_guard::violations() == 0 ? 0 : 1;
 }

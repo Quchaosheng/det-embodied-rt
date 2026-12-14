@@ -13,5 +13,8 @@ fi
 
 mkdir -p build
 "$CC" -O2 -fPIC -shared -o build/libdetrt_mallocguard.so malloc_guard_preload.c -ldl
-"$CC" -O2 -Wall -Wextra -Werror -o build/malloc_guard_selftest malloc_guard_selftest.c -ldl
+# 自测里的 malloc(64)/free 故意不做任何使用，-O2 下 clang 会把这对分配消掉，
+# 导致 LD_PRELOAD 根本看不到它、自测误报 FAIL。关掉这两个 builtin 的消除。
+"$CC" -O2 -fno-builtin-malloc -fno-builtin-free -Wall -Wextra -Werror \
+    -o build/malloc_guard_selftest malloc_guard_selftest.c -ldl
 LD_PRELOAD="$PWD/build/libdetrt_mallocguard.so" DETRT_GUARD=1 ./build/malloc_guard_selftest

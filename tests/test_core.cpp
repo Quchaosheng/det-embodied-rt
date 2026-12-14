@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -52,8 +53,76 @@ int g_failures = 0;
     CHECK(std::fabs(static_cast<double>(a) - static_cast<double>(b)) <= static_cast<double>(tol))
 
 constexpr std::uint64_t kPeriodNs = 1000000ULL;  // 1kHz
+constexpr std::uint64_t kStep50HzNs = 20 * kPeriodNs;  // 50Hz 策略：每个动作步 20ms
+constexpr std::uint64_t kSupplyMs = 920;  // 1s 覆盖 - 80ms 推理：持续供给的最小请求间隔
 
 using Rtc = det_rt::RtcController<14, 50, 8>;
+
+// 50Hz 策略、50 步/块（覆盖 1s）、给定延迟的动作块。
+// 第 s 步在关节 0 上的值就是 s，方便直接从输出核对"应用的是哪一步"。
+Rtc::Chunk make_50hz_chunk(std::uint64_t generation, std::uint64_t start_ns, std::uint64_t latency_ns,
+                           std::size_t steps = 50) {
+    Rtc::Chunk c{};
+    c.generation = generation;
+    c.source_frame_id = generation == 0 ? 0 : generation - 1;
+    c.start_ns = start_ns;
+    c.step_period_ns = kStep50HzNs;
+    c.infer_start_ns = start_ns;
+    c.ready_ns = start_ns + latency_ns;
+    c.steps = steps;
+    for (std::size_t s = 0; s < 50; ++s) {
+        for (std::size_t j = 0; j < 14; ++j) {
+            c.q[s][j] = static_cast<float>(s) + 0.01F * static_cast<float>(j);
+        }
+    }
+    return c;
+}
+
+struct ChunkPlan {
+    std::uint64_t start_ns;
+    std::uint64_t latency_ns;
+    std::size_t steps;
+};
+
+struct TimelineRun {
+    Rtc::Stats stats{};
+    std::uint64_t transition_age[4]{0, 0, 0, 0};  // 前四次"应用步切换"时的信息年龄
+    std::size_t transitions{0};
+};
+
+// 确定性时间线：伺服 1kHz，块只在 ready 时才交到控制器；t=0 起跑 ticks 个伺服拍。
+TimelineRun run_timeline(const std::vector<ChunkPlan>& plans, std::uint64_t ticks) {
+    TimelineRun run;
+    Rtc rtc;
+    std::array<float, 14> out{};
+    std::size_t next = 0;
+    std::size_t last_step = 0;
+    std::uint64_t last_gen = 0;
+    bool have_applied = false;
+
+    for (std::uint64_t t = 0; t < ticks; ++t) {
+        const std::uint64_t now = t * kPeriodNs;
+        while (next < plans.size() && plans[next].start_ns + plans[next].latency_ns <= now) {
+            rtc.publish(make_50hz_chunk(next + 1, plans[next].start_ns, plans[next].latency_ns,
+                                        plans[next].steps));
+            ++next;
+        }
+        const bool ok = rtc.tick(now, kPeriodNs, 0, out);
+        const auto& st = rtc.stats();
+        if (ok && (!have_applied || st.last_step != last_step || st.last_generation != last_gen)) {
+            if (run.transitions < 4) {
+                run.transition_age[run.transitions] =
+                    now - plans[st.last_generation - 1].start_ns;
+            }
+            ++run.transitions;
+            last_step = st.last_step;
+            last_gen = st.last_generation;
+            have_applied = true;
+        }
+    }
+    run.stats = rtc.stats();
+    return run;
+}
 
 void test_arena() {
     const std::vector<det_rt::TensorLifespan> graph = {
@@ -178,16 +247,22 @@ void test_rtc_controller() {
 
     Rtc::Chunk a{};
     a.generation = 1;
+    a.start_ns = 0;
+    a.step_period_ns = kPeriodNs;  // 1kHz 策略、50 步覆盖 50ms
     a.infer_start_ns = 0;
     a.ready_ns = 10 * kPeriodNs;  // 推理耗时 10ms
     for (std::size_t i = 0; i < 50; ++i) a.q[i][0] = static_cast<float>(i);
     rtc.publish(a);
 
     CHECK(rtc.tick(a.ready_ns, kPeriodNs, 50 * kPeriodNs, out));
-    CHECK_NEAR(out[0], 10.0, 1e-6);  // 前缀冻结：从第 10 步起，而不是第 0 步
+    CHECK_NEAR(out[0], 10.0, 1e-6);  // 按实际应用时刻选步：从第 10 步起，而不是第 0 步
+    CHECK(rtc.cursor() == 10);
+    CHECK(rtc.stats().chunks_accepted == 1);
 
     Rtc::Chunk b{};
     b.generation = 2;
+    b.start_ns = a.ready_ns;
+    b.step_period_ns = kPeriodNs;
     b.infer_start_ns = a.ready_ns;
     b.ready_ns = a.ready_ns + 10 * kPeriodNs;
     for (auto& row : b.q) row.fill(100.0f);
@@ -207,7 +282,529 @@ void test_rtc_controller() {
     CHECK(max_delta < 20.0F);  // 90 的跳变被 8 拍余弦窗口摊开
 
     std::array<float, 14> stale{};
-    CHECK(!rtc.tick(b.ready_ns + 51 * kPeriodNs, kPeriodNs, 50 * kPeriodNs, stale));  // 超时 fail-closed
+    stale.fill(-7.0F);
+    CHECK(!rtc.tick(b.ready_ns + 51 * kPeriodNs, kPeriodNs, 50 * kPeriodNs,
+                    stale));  // 有效期结束 / 超时 fail-closed，且不写 out
+    CHECK_NEAR(stale[0], -7.0F, 0.0);
+    CHECK(rtc.stats().chunks_rejected_late == 0);
+    CHECK(rtc.stats().ticks_expired == 1);
+}
+
+// MD §04 的 50Hz 例子：策略 50Hz（步长 20ms）、50 步/块（覆盖 1s）、伺服 1ms、
+// 观测@0ms、推理 80ms。验证：80ms 从第 4 步开始；80/100/120/140 四步平均年龄 110ms；
+// 末步覆盖 980–1000ms；1000ms 过期 fail-closed；默认不保持末项；显式 hold 才可延长。
+void test_time_contract_50hz() {
+    Rtc rtc;
+    std::array<float, 14> out{};
+    out.fill(-1.0F);
+    rtc.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs));
+
+    // 0–79ms：块在途，尚未就绪 → fail-closed，out 不被写
+    bool early_ok = false;
+    for (int t = 0; t < 80; ++t) {
+        early_ok = rtc.tick(static_cast<std::uint64_t>(t) * kPeriodNs, kPeriodNs, 0, out) || early_ok;
+    }
+    CHECK(!early_ok);
+    CHECK(rtc.stats().ticks_not_ready == 80);
+    CHECK(rtc.stats().actual_returns == 0);
+    CHECK_NEAR(out[0], -1.0F, 0.0);
+
+    // 80ms：从第 4 步开始（丢掉已过期的 0–3 步），不是丢整块，也不是从第 0 步重放
+    CHECK(rtc.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(rtc.cursor() == 4);
+    CHECK(rtc.stats().last_step == 4);
+    CHECK_NEAR(out[0], 4.0, 1e-6);
+    CHECK(rtc.stats().first_age_ns == 80 * kPeriodNs);
+    CHECK(rtc.stats().chunks_accepted == 1);
+
+    // 四步：80/100/120/140ms 依次应用第 4/5/6/7 步 → 年龄 80/100/120/140，均值 110ms
+    std::uint64_t ages[4] = {80 * kPeriodNs, 0, 0, 0};
+    std::size_t transitions = 1;
+    bool ok = true;
+    for (std::uint64_t t_ms = 81; t_ms <= 140; ++t_ms) {
+        ok = rtc.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && ok;
+        const std::size_t expect_step = 4 + (t_ms >= 80 ? (t_ms - 80) / 20 : 0);
+        CHECK(rtc.stats().last_step == expect_step);
+        if (t_ms == 100 || t_ms == 120 || t_ms == 140) {
+            CHECK_NEAR(out[0], static_cast<float>(expect_step), 1e-5);
+            ages[transitions++] = t_ms * kPeriodNs;
+        }
+    }
+    CHECK(ok);
+    CHECK(transitions == 4);
+    CHECK(ages[0] == 80 * kPeriodNs);
+    CHECK(ages[1] == 100 * kPeriodNs);
+    CHECK(ages[2] == 120 * kPeriodNs);
+    CHECK(ages[3] == 140 * kPeriodNs);
+    CHECK((ages[0] + ages[1] + ages[2] + ages[3]) / 4 == 110 * kPeriodNs);
+
+    // 141–999ms：一直用到第 49 步（980–1000ms），信息年龄最大到 999ms
+    bool all_ok = true;
+    for (std::uint64_t t_ms = 141; t_ms <= 999; ++t_ms) {
+        all_ok = rtc.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && all_ok;
+        if (t_ms == 979) CHECK(rtc.stats().last_step == 48);
+        if (t_ms == 980) {
+            CHECK(rtc.stats().last_step == 49);
+            CHECK_NEAR(out[0], 49.0, 1e-5);
+        }
+        if (t_ms == 999) {
+            CHECK(rtc.stats().last_step == 49);
+            CHECK(rtc.cursor() == 49);
+        }
+    }
+    CHECK(all_ok);
+    CHECK(rtc.stats().max_age_ns == 999 * kPeriodNs);
+    CHECK(rtc.stats().expected_returns == 1000);  // 0–999ms 共 1000 拍
+    CHECK(rtc.stats().actual_returns == 920);     // 80–999ms 共 920 拍
+    CHECK(rtc.stats().steps_applied == 46);       // 第 4..49 步
+    CHECK(rtc.stats().held_ticks == 0);
+
+    // 1000ms：有效期终点（[980,1000) 之后）→ 过期 fail-closed，绝不保持末项
+    out.fill(-2.0F);
+    CHECK(!rtc.tick(1000 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(rtc.stats().last_step == 49);  // 状态停在末步，但不再返回它
+    CHECK_NEAR(out[0], -2.0F, 0.0);
+    CHECK(rtc.stats().ticks_expired == 1);
+    CHECK(rtc.stats().chunks_accepted == 1);
+
+    // 旧块不可无限复用：过期后 100 拍里一个有效返回都没有
+    bool revived = false;
+    for (std::uint64_t t_ms = 1001; t_ms <= 1100; ++t_ms) {
+        revived = rtc.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) || revived;
+    }
+    CHECK(!revived);
+    CHECK(rtc.stats().actual_returns == 920);
+    CHECK(rtc.stats().ticks_expired == 101);
+
+    // 末项保持由契约显式定义：默认 0；显式 hold_last_ns=20ms 时末步可再保持一个步长
+    Rtc held;
+    Rtc::Chunk h = make_50hz_chunk(1, 0, 80 * kPeriodNs);
+    h.hold_last_ns = 20 * kPeriodNs;
+    held.publish(h);
+    bool held_ok = true;
+    for (std::uint64_t t_ms = 80; t_ms <= 1019; ++t_ms) {
+        held_ok = held.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && held_ok;
+    }
+    CHECK(held_ok);
+    CHECK(held.stats().held_ticks == 20);  // 1000–1019ms 共 20 个伺服拍
+    CHECK(held.stats().max_age_ns == 1019 * kPeriodNs);
+    CHECK(held.stats().steps_applied == 46);  // 保持期不产生新步
+    CHECK(!held.tick(1020 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(held.stats().chunks_rejected_late == 0);  // 是过期，不是迟到
+    CHECK(held.stats().ticks_expired == 1);
+}
+
+// 反例 2（MD §05）：50 步、每步 1ms、延迟 57ms。旧实现把 delay_steps 夹到 49 并接受末项；
+// 新契约：ready(57ms) 已超过有效期终点(50ms) → 按 late 拒收，末项绝不返回。
+void test_late_chunk_rejected() {
+    Rtc rtc;
+    std::array<float, 14> out{};
+    out.fill(-9.0F);
+
+    Rtc::Chunk late{};
+    late.generation = 1;
+    late.start_ns = 0;
+    late.step_period_ns = kPeriodNs;
+    late.infer_start_ns = 0;
+    late.ready_ns = 57 * kPeriodNs;
+    late.steps = 50;
+    for (std::size_t s = 0; s < 50; ++s) late.q[s].fill(static_cast<float>(s));
+    late.q[49].fill(42.0F);  // 旧实现会把这个末项返回出去
+    rtc.publish(late);
+
+    CHECK(!rtc.tick(late.ready_ns, kPeriodNs, 0, out));
+    CHECK(rtc.stats().chunks_rejected_late == 1);
+    CHECK(rtc.stats().chunks_accepted == 0);
+    CHECK(rtc.stats().actual_returns == 0);
+    CHECK(rtc.stats().ticks_late == 1);
+    CHECK_NEAR(out[0], -9.0F, 0.0);  // 既不写末项，也不写任何旧指令
+
+    bool returned = false;
+    for (int k = 1; k <= 10; ++k) {
+        returned = rtc.tick(late.ready_ns + static_cast<std::uint64_t>(k) * kPeriodNs, kPeriodNs, 0,
+                            out) ||
+                   returned;
+    }
+    CHECK(!returned);
+    CHECK(rtc.stats().actual_returns == 0);
+    CHECK(rtc.stats().ticks_late == 11);
+
+    // 边界：ready=49ms 还能用第 49 步（有效区间 [49,50)）；ready=50ms 恰好到期 → late
+    Rtc timely;
+    Rtc::Chunk c49{};
+    c49.generation = 3;
+    c49.step_period_ns = kPeriodNs;
+    c49.ready_ns = 49 * kPeriodNs;
+    for (std::size_t s = 0; s < 50; ++s) c49.q[s].fill(static_cast<float>(s));
+    timely.publish(c49);
+    CHECK(timely.tick(49 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(timely.cursor() == 49);
+    CHECK_NEAR(out[0], 49.0, 1e-6);
+
+    Rtc boundary;
+    Rtc::Chunk c50{};
+    c50.generation = 4;
+    c50.step_period_ns = kPeriodNs;
+    c50.ready_ns = 50 * kPeriodNs;
+    boundary.publish(c50);
+    CHECK(!boundary.tick(50 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(boundary.stats().chunks_rejected_late == 1);
+
+    // 50Hz 块：ready=999ms 时第 49 步可用；ready=1000ms 恰好过期 → late
+    Rtc just_in_time;
+    just_in_time.publish(make_50hz_chunk(1, 0, 999 * kPeriodNs));
+    CHECK(just_in_time.tick(999 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(just_in_time.cursor() == 49);
+    CHECK_NEAR(out[0], 49.0, 1e-6);
+
+    Rtc too_late;
+    too_late.publish(make_50hz_chunk(1, 0, 1000 * kPeriodNs));
+    CHECK(!too_late.tick(1000 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(too_late.stats().chunks_rejected_late == 1);
+
+    // 迟到的新块不打断仍在有效期内的旧块：旧块 gen=1 覆盖 0–1000ms，
+    // 晚到的 gen=2（覆盖 0–100ms）在 200ms 才 ready → 拒收，旧块继续走第 10 步
+    Rtc mixed;
+    mixed.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs));
+    bool mixed_ok = true;
+    for (std::uint64_t t_ms = 80; t_ms <= 200; ++t_ms) {
+        if (t_ms == 200) mixed.publish(make_50hz_chunk(2, 0, 200 * kPeriodNs, 5));
+        mixed_ok = mixed.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && mixed_ok;
+    }
+    CHECK(mixed_ok);
+    CHECK(mixed.stats().chunks_rejected_late == 1);
+    CHECK(mixed.generation() == 1);
+    CHECK(mixed.stats().last_step == 10);
+    CHECK_NEAR(out[0], 10.0, 1e-5);
+}
+
+// 乱序 / 旧代次 / 重复代次 / NaN·Inf / 字段非法分别计数并拒收，旧块有效时继续。
+void test_old_generation_and_invalid_chunks() {
+    Rtc rtc;
+    std::array<float, 14> out{};
+
+    rtc.publish(make_50hz_chunk(5, 0, 80 * kPeriodNs));
+    bool ok = true;
+    for (std::uint64_t t_ms = 80; t_ms <= 160; ++t_ms) {
+        if (t_ms == 100) {  // 乱序旧代次 gen=3（形状合法）→ 拒收，旧块继续
+            rtc.publish(make_50hz_chunk(3, 0, 100 * kPeriodNs));
+        }
+        if (t_ms == 120) {  // 重复代次 gen=5（生产者重发同一块）→ 拒收，不重复切换
+            rtc.publish(make_50hz_chunk(5, 0, 120 * kPeriodNs));
+        }
+        if (t_ms == 140) {  // NaN（任一关节、任一行）→ 整块无效
+            Rtc::Chunk nan = make_50hz_chunk(6, 0, 140 * kPeriodNs);
+            nan.q[5][2] = std::nanf("");
+            rtc.publish(nan);
+        }
+        if (t_ms == 160) {  // Inf 且只声明 5 步：未使用行（row 40）带 Inf 仍整块无效
+            Rtc::Chunk inf = make_50hz_chunk(7, 0, 160 * kPeriodNs);
+            inf.steps = 5;
+            inf.q[40][0] = std::numeric_limits<float>::infinity();
+            rtc.publish(inf);
+        }
+        ok = rtc.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && ok;
+        if (t_ms == 100) {
+            CHECK(rtc.stats().chunks_rejected_old == 1);
+            CHECK(rtc.generation() == 5);
+            CHECK(rtc.stats().last_step == 5);
+            CHECK_NEAR(out[0], 5.0, 1e-5);
+        }
+        if (t_ms == 120) {
+            CHECK(rtc.stats().chunks_rejected_old == 2);
+            CHECK(rtc.stats().chunks_accepted == 1);
+            CHECK(rtc.generation() == 5);
+        }
+        if (t_ms == 140) {
+            CHECK(rtc.stats().chunks_rejected_invalid == 1);
+            CHECK(rtc.generation() == 5);
+            CHECK(rtc.stats().last_step == 7);
+        }
+        if (t_ms == 160) {
+            CHECK(rtc.stats().chunks_rejected_invalid == 2);
+            CHECK(rtc.generation() == 5);
+            CHECK(rtc.stats().last_step == 8);
+        }
+    }
+    CHECK(ok);
+
+    // 字段非法：step_period=0 / steps=0 / steps>Horizon / ready<infer_start
+    Rtc bad_period;
+    Rtc::Chunk p0 = make_50hz_chunk(1, 0, 80 * kPeriodNs);
+    p0.step_period_ns = 0;
+    bad_period.publish(p0);
+    CHECK(!bad_period.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(bad_period.stats().chunks_rejected_invalid == 1);
+
+    Rtc bad_steps;
+    Rtc::Chunk s0 = make_50hz_chunk(1, 0, 80 * kPeriodNs);
+    s0.steps = 0;
+    bad_steps.publish(s0);
+    CHECK(!bad_steps.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(bad_steps.stats().chunks_rejected_invalid == 1);
+
+    Rtc too_many_steps;
+    Rtc::Chunk s51 = make_50hz_chunk(1, 0, 80 * kPeriodNs);
+    s51.steps = 51;
+    too_many_steps.publish(s51);
+    CHECK(!too_many_steps.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(too_many_steps.stats().chunks_rejected_invalid == 1);
+
+    Rtc inverted;
+    Rtc::Chunk inv = make_50hz_chunk(1, 0, 80 * kPeriodNs);
+    inv.infer_start_ns = inv.ready_ns + 1;  // 推理结束早于开始 → 时间戳倒挂
+    inverted.publish(inv);
+    CHECK(!inverted.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(inverted.stats().chunks_rejected_invalid == 1);
+}
+
+// timeout_ns 是从 ready 起算的额外上限；时间戳倒挂；预取块（ready < start）。
+void test_timeout_and_clock_backwards() {
+    Rtc rtc;
+    std::array<float, 14> out{};
+
+    // 块本身覆盖 0–50ms；timeout=20ms 时 0–20ms 可用，21ms 起即使块未过期也判 stale
+    Rtc::Chunk c{};
+    c.generation = 1;
+    c.step_period_ns = kPeriodNs;
+    c.ready_ns = 0;
+    c.steps = 50;
+    for (std::size_t s = 0; s < 50; ++s) c.q[s].fill(static_cast<float>(s));
+    rtc.publish(c);
+    constexpr std::uint64_t kTimeout = 20 * kPeriodNs;
+    bool ok = true;
+    for (int t = 0; t <= 20; ++t) {
+        ok = rtc.tick(static_cast<std::uint64_t>(t) * kPeriodNs, kPeriodNs, kTimeout, out) && ok;
+    }
+    CHECK(ok);  // 0–20ms 仍允许
+    CHECK(rtc.stats().actual_returns == 21);
+    out.fill(-3.0F);
+    CHECK(!rtc.tick(21 * kPeriodNs, kPeriodNs, kTimeout, out));  // now-ready=21ms > 20ms → stale
+    CHECK(rtc.stats().ticks_stale == 1);
+    CHECK_NEAR(out[0], -3.0F, 0.0);
+    CHECK(!rtc.has_active());
+    CHECK(rtc.stats().chunks_accepted == 1);
+
+    // 块尚未被接受就已超过 timeout：chunk 级 stale 拒收，而不是接受后再丢弃
+    Rtc stale_chunk;
+    Rtc::Chunk sc{};
+    sc.generation = 1;
+    sc.step_period_ns = kPeriodNs;
+    sc.ready_ns = 0;
+    sc.steps = 50;
+    stale_chunk.publish(sc);
+    CHECK(!stale_chunk.tick(21 * kPeriodNs, kPeriodNs, kTimeout, out));
+    CHECK(stale_chunk.stats().chunks_rejected_stale == 1);
+    CHECK(stale_chunk.stats().chunks_accepted == 0);
+    CHECK(stale_chunk.stats().ticks_stale == 1);
+
+    // 时间戳倒挂：now 回退 → fail-closed，状态不变；时间恢复后继续
+    Rtc back;
+    back.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs));
+    CHECK(back.tick(100 * kPeriodNs, kPeriodNs, 0, out));
+    const float before = out[0];
+    std::array<float, 14> sentinel{};
+    sentinel.fill(-5.0F);
+    CHECK(!back.tick(99 * kPeriodNs, kPeriodNs, 0, sentinel));
+    CHECK(back.stats().ticks_clock_backwards == 1);
+    CHECK_NEAR(sentinel[0], -5.0F, 0.0);
+    CHECK(back.has_active());
+    CHECK(back.tick(101 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(back.stats().last_step == 5);
+    CHECK_NEAR(before, 5.0, 1e-5);
+    CHECK_NEAR(out[0], 5.0, 1e-5);
+    CHECK(back.stats().actual_returns == 2);
+
+    // 预取块：ready < start，等到 start 才可用
+    Rtc prefetch;
+    Rtc::Chunk p = make_50hz_chunk(1, 100 * kPeriodNs, 0);
+    p.infer_start_ns = 0;
+    p.ready_ns = 0;  // 0ms 就绪，但动作参考时刻是 100ms
+    prefetch.publish(p);
+    bool early = false;
+    for (int t = 0; t < 100; ++t) {
+        early = prefetch.tick(static_cast<std::uint64_t>(t) * kPeriodNs, kPeriodNs, 0, out) || early;
+    }
+    CHECK(!early);
+    CHECK(prefetch.stats().ticks_not_ready == 100);
+    CHECK(prefetch.tick(100 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(prefetch.cursor() == 0);
+    CHECK(prefetch.stats().first_age_ns == 0);
+
+    // 等待中的预取块被更新代次覆盖：只按最新块接续，旧预取块不生效
+    Rtc supersede;
+    Rtc::Chunk p1 = make_50hz_chunk(1, 100 * kPeriodNs, 40 * kPeriodNs);
+    p1.infer_start_ns = 40 * kPeriodNs;
+    p1.ready_ns = 40 * kPeriodNs;  // ready=40ms < start=100ms：预取等待
+    supersede.publish(p1);
+    CHECK(!supersede.tick(0, kPeriodNs, 0, out));
+    Rtc::Chunk p2 = make_50hz_chunk(2, 100 * kPeriodNs, 0);
+    p2.infer_start_ns = 0;
+    p2.ready_ns = 100 * kPeriodNs;
+    supersede.publish(p2);
+    bool pre_ok = false;
+    for (std::uint64_t t_ms = 50; t_ms <= 99; ++t_ms) {
+        pre_ok = supersede.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) || pre_ok;
+    }
+    CHECK(!pre_ok);  // 新块 ready=100ms 之前仍然 fail-closed
+    bool supersede_ok = true;
+    for (std::uint64_t t_ms = 100; t_ms <= 120; ++t_ms) {
+        supersede_ok = supersede.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && supersede_ok;
+    }
+    CHECK(supersede_ok);
+    CHECK(supersede.stats().chunks_received == 2);
+    CHECK(supersede.stats().chunks_accepted == 1);
+    CHECK(supersede.stats().chunks_rejected_old == 0);
+    CHECK(supersede.generation() == 2);
+    CHECK(supersede.stats().first_age_ns == 0);
+    CHECK(supersede.stats().first_applied_ns == 100 * kPeriodNs);
+
+    // 非法伺服周期：fail-closed，不输出
+    Rtc bad_servo;
+    CHECK(!bad_servo.tick(0, 0, 0, out));
+    CHECK(bad_servo.stats().ticks_invalid == 1);
+    CHECK(bad_servo.stats().expected_returns == 1);
+    CHECK(bad_servo.stats().actual_returns == 0);
+}
+
+// 持续供给 vs 中途断供两条时间线：同样的 50Hz/50 步/20ms/80ms 配置，唯一差别是断供后
+// 没有新块。断言 expected/actual、过期拍数、实际应用步数、信息年龄。
+void test_continuous_vs_outage_timeline() {
+    const std::vector<ChunkPlan> continuous = {
+        {0, 80 * kPeriodNs, 50},
+        {920 * kPeriodNs, 80 * kPeriodNs, 50},
+        {1840 * kPeriodNs, 80 * kPeriodNs, 50},
+        {2760 * kPeriodNs, 80 * kPeriodNs, 50},
+    };
+    const TimelineRun a = run_timeline(continuous, 3000);
+    CHECK(a.stats.expected_returns == 3000);
+    CHECK(a.stats.actual_returns == 2920);  // 前 80 拍无块；80–2999ms 全部有效
+    CHECK(a.stats.ticks_no_chunk == 80);
+    CHECK(a.stats.ticks_expired == 0);
+    CHECK(a.stats.ticks_not_ready == 0);
+    CHECK(a.stats.chunks_accepted == 4);
+    CHECK(a.stats.chunks_rejected_late == 0);
+    CHECK(a.stats.chunks_rejected_invalid == 0);
+    CHECK(a.stats.chunks_rejected_old == 0);
+    CHECK(a.transitions >= 4);
+    CHECK(a.transition_age[0] == 80 * kPeriodNs);
+    CHECK(a.transition_age[1] == 100 * kPeriodNs);
+    CHECK(a.transition_age[2] == 120 * kPeriodNs);
+    CHECK(a.transition_age[3] == 140 * kPeriodNs);
+    CHECK((a.transition_age[0] + a.transition_age[1] + a.transition_age[2] +
+           a.transition_age[3]) /
+              4 ==
+          110 * kPeriodNs);
+    CHECK(a.stats.first_age_ns == 80 * kPeriodNs);
+    CHECK(a.stats.max_age_ns == 999 * kPeriodNs);  // 每块最后一步 980ms 采样、999ms 仍在用
+    CHECK(a.stats.last_generation == 4);
+    CHECK(a.stats.steps_applied == 146);  // 46×3 + 第 4 块 8 步
+    CHECK(a.stats.last_applied_ns == 2999 * kPeriodNs);
+    CHECK(a.stats.held_ticks == 0);
+
+    const std::vector<ChunkPlan> outage = {
+        {0, 80 * kPeriodNs, 50},
+        {920 * kPeriodNs, 80 * kPeriodNs, 50},
+    };
+    const TimelineRun b = run_timeline(outage, 3000);
+    CHECK(b.stats.expected_returns == 3000);
+    CHECK(b.stats.actual_returns == 1840);  // 80–1919ms
+    CHECK(b.stats.ticks_no_chunk == 80);
+    CHECK(b.stats.ticks_expired == 1080);  // 1920–2999ms：旧块过期后不再复用
+    CHECK(b.stats.chunks_accepted == 2);
+    CHECK(b.stats.last_generation == 2);
+    CHECK(b.stats.first_age_ns == 80 * kPeriodNs);
+    CHECK(b.stats.max_age_ns == 999 * kPeriodNs);
+    CHECK(b.stats.last_applied_ns == 1919 * kPeriodNs);
+    CHECK(b.stats.steps_applied == 92);  // 两块各 46 步
+    CHECK(b.stats.last_step == 49);
+    CHECK(b.stats.held_ticks == 0);
+    CHECK(b.stats.expected_returns ==
+          b.stats.actual_returns + b.stats.ticks_no_chunk + b.stats.ticks_expired);
+}
+
+// MD §14 纸上练习：80/100/120/140ms 四步、首次年龄 80ms、均值 110ms；
+// 降低推理延迟 vs 缩短每块实际执行长度分别改变哪些数。
+void test_paper_exercise_ages() {
+    // 基准：观测@0ms、推理 80ms、步长 20ms
+    Rtc base;
+    std::array<float, 14> out{};
+    base.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs));
+    std::uint64_t ages[4] = {0, 0, 0, 0};
+    std::size_t n = 0;
+    std::size_t last_step = 999;
+    for (std::uint64_t t_ms = 80; t_ms <= 140; ++t_ms) {
+        CHECK(base.tick(t_ms * kPeriodNs, kPeriodNs, 0, out));
+        if (base.stats().last_step != last_step) {
+            if (n < 4) ages[n++] = t_ms * kPeriodNs;
+            last_step = base.stats().last_step;
+        }
+    }
+    CHECK(n == 4);
+    CHECK(base.stats().first_age_ns == 80 * kPeriodNs);
+    CHECK(ages[0] == 80 * kPeriodNs);
+    CHECK(ages[1] == 100 * kPeriodNs);
+    CHECK(ages[2] == 120 * kPeriodNs);
+    CHECK(ages[3] == 140 * kPeriodNs);
+    CHECK((ages[0] + ages[1] + ages[2] + ages[3]) / 4 == 110 * kPeriodNs);
+
+    // 降低推理延迟 80→40ms：首用年龄 40ms；四步 40/60/80/100ms，均值 70ms
+    Rtc fast;
+    fast.publish(make_50hz_chunk(1, 0, 40 * kPeriodNs));
+    std::uint64_t fast_ages[4] = {0, 0, 0, 0};
+    std::size_t fn = 0;
+    std::size_t fs = 999;
+    bool ok = true;
+    for (std::uint64_t t_ms = 40; t_ms <= 100; ++t_ms) {
+        ok = fast.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && ok;
+        if (fast.stats().last_step != fs) {
+            if (fn < 4) fast_ages[fn++] = t_ms * kPeriodNs;
+            fs = fast.stats().last_step;
+        }
+    }
+    CHECK(ok);
+    CHECK(fn == 4);
+    CHECK(fast.stats().first_age_ns == 40 * kPeriodNs);
+    CHECK(fast.stats().first_applied_ns == 40 * kPeriodNs);
+    CHECK(fast_ages[0] == 40 * kPeriodNs);
+    CHECK(fast_ages[1] == 60 * kPeriodNs);
+    CHECK(fast_ages[2] == 80 * kPeriodNs);
+    CHECK(fast_ages[3] == 100 * kPeriodNs);
+    CHECK((fast_ages[0] + fast_ages[1] + fast_ages[2] + fast_ages[3]) / 4 == 70 * kPeriodNs);
+
+    // 缩短每块实际执行长度、推理延迟仍 80ms：
+    //   steps=4（覆盖 80ms）→ ready=80ms 时已到终点，整块迟到拒收；
+    //   steps=8（覆盖 160ms）→ 四步仍是 80/100/120/140，均值 110ms；
+    //   变化的是尾部：最大信息年龄从 999ms 降到 159ms。
+    Rtc too_short;
+    too_short.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs, 4));
+    CHECK(!too_short.tick(80 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(too_short.stats().chunks_rejected_late == 1);
+    CHECK(too_short.stats().actual_returns == 0);
+
+    Rtc short_block;
+    short_block.publish(make_50hz_chunk(1, 0, 80 * kPeriodNs, 8));
+    std::uint64_t short_ages[4] = {0, 0, 0, 0};
+    std::size_t sn = 0;
+    std::size_t ss = 999;
+    bool short_ok = true;
+    for (std::uint64_t t_ms = 80; t_ms <= 159; ++t_ms) {
+        short_ok = short_block.tick(t_ms * kPeriodNs, kPeriodNs, 0, out) && short_ok;
+        if (short_block.stats().last_step != ss) {
+            if (sn < 4) short_ages[sn++] = t_ms * kPeriodNs;
+            ss = short_block.stats().last_step;
+        }
+    }
+    CHECK(short_ok);
+    CHECK(sn == 4);
+    CHECK(short_ages[0] == 80 * kPeriodNs);
+    CHECK(short_ages[1] == 100 * kPeriodNs);
+    CHECK(short_ages[2] == 120 * kPeriodNs);
+    CHECK(short_ages[3] == 140 * kPeriodNs);
+    CHECK((short_ages[0] + short_ages[1] + short_ages[2] + short_ages[3]) / 4 == 110 * kPeriodNs);
+    CHECK(short_block.stats().max_age_ns == 159 * kPeriodNs);  // 第 7 步覆盖 140–160ms
+    CHECK(short_block.stats().steps_applied == 4);
+    CHECK(!short_block.tick(160 * kPeriodNs, kPeriodNs, 0, out));
 }
 
 void test_kv_pool() {
@@ -962,39 +1559,130 @@ void test_histogram() {
 void test_zero_alloc_steady_state() {
     auto hist = std::make_unique<det_rt::FixedHistogram<(1U << 16)>>();
     auto pool = std::make_unique<det_rt::PagedKvPool>(64, 16, 64);
-    auto rtc = std::make_unique<Rtc>();
     std::array<float, 14> out{};
 
-    Rtc::Chunk chunk{};
-    chunk.infer_start_ns = 0;
-    chunk.ready_ns = 10 * kPeriodNs;
-    for (std::size_t i = 0; i < 50; ++i) {
-        for (std::size_t j = 0; j < 14; ++j) chunk.q[i][j] = 0.01F * static_cast<float>(i + j);
-    }
+    // 真实持续供给时间线：50Hz 策略、50 步/块（步长 20ms、覆盖 1s）、推理 80ms。
+    // 每 920ms 发下一块（1s 覆盖 - 80ms 推理），下一块恰好在前一块到期的 1000ms ready。
+    // 从首块 ready 的 80ms 起跑 100000 个 1kHz 伺服拍：每一拍都必须返回有效动作。
+    auto make_chunk_at = [](Rtc::Chunk& c, std::uint64_t index) {
+        const std::uint64_t start = index * kSupplyMs * kPeriodNs;
+        c.generation = index + 1;
+        c.source_frame_id = index;
+        c.start_ns = start;
+        c.step_period_ns = kStep50HzNs;
+        c.infer_start_ns = start;
+        c.ready_ns = start + 80 * kPeriodNs;
+        c.hold_last_ns = 0;
+        c.steps = 50;
+        for (std::size_t s = 0; s < 50; ++s) {
+            for (std::size_t j = 0; j < 14; ++j) {
+                c.q[s][j] = static_cast<float>(s) + 0.01F * static_cast<float>(j);
+            }
+        }
+    };
 
-    // 预热：把 stdio/分配器的懒初始化全部跑掉，再进稳态窗口
-    for (int i = 0; i < 200; ++i) {
-        chunk.generation = static_cast<std::uint64_t>(i);
-        rtc->publish(chunk);
-        rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
-        hist->record(static_cast<std::uint64_t>(i));
-        const auto warm = pool->acquire(static_cast<std::uint64_t>(i % 32));
-        if (warm != det_rt::PagedKvPool::kInvalid) pool->release(warm);
+    // 预热：把 stdio / 分配器懒初始化跑掉（用独立 Rtc，避免把它的时间/代次带进稳态窗口）
+    {
+        Rtc warm_rtc;
+        Rtc::Chunk warm{};
+        make_chunk_at(warm, 0);
+        for (int i = 0; i < 200; ++i) {
+            Rtc::Chunk w = warm;
+            w.generation = static_cast<std::uint64_t>(i + 1);
+            w.start_ns = 0;
+            w.infer_start_ns = 0;
+            w.ready_ns = 0;
+            warm_rtc.publish(w);
+            warm_rtc.tick(static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 0, out);
+            hist->record(static_cast<std::uint64_t>(i));
+            const auto warm_blk = pool->acquire(static_cast<std::uint64_t>(i % 32));
+            if (warm_blk != det_rt::PagedKvPool::kInvalid) pool->release(warm_blk);
+        }
     }
+    auto rtc = std::make_unique<Rtc>();  // 在进窗口前构造，窗口内不再 new
+
+    constexpr std::uint64_t kTicks = 100000;
+    constexpr std::uint64_t kFirstReadyMs = 80;
+    std::uint64_t returns = 0;
+    std::uint64_t chunk_index = 0;
+    Rtc::Chunk chunk{};
 
     det_rt::malloc_guard::reset();
     det_rt::malloc_guard::lock();
-    for (int i = 0; i < 100000; ++i) {
-        chunk.generation = static_cast<std::uint64_t>(i + 1000);
-        rtc->publish(chunk);
-        rtc->tick(chunk.ready_ns + static_cast<std::uint64_t>(i) * kPeriodNs, kPeriodNs, 50 * kPeriodNs, out);
-        hist->record(static_cast<std::uint64_t>(i));
-        const auto blk = pool->acquire(static_cast<std::uint64_t>(i % 64));
+    for (std::uint64_t i = 0; i < kTicks; ++i) {
+        const std::uint64_t now = (kFirstReadyMs + i) * kPeriodNs;
+        if (i % kSupplyMs == 0) {  // 下一块在其 ready 时刻交给控制器
+            make_chunk_at(chunk, chunk_index++);
+            rtc->publish(chunk);
+        }
+        const bool ok = rtc->tick(now, kPeriodNs, 0, out);
+        returns += ok ? 1U : 0U;
+        hist->record(i);
+        const auto blk = pool->acquire(i % 64);
         if (blk != det_rt::PagedKvPool::kInvalid) pool->release(blk);
     }
     det_rt::malloc_guard::unlock();
 
-    CHECK(det_rt::malloc_guard::violations() == 0);  // 稳态 10 万周期零堆分配
+    // 先证明这 10 万拍确实是"有效路径"：每一拍都返回了有效动作，再宣称零分配
+    CHECK(returns == kTicks);
+    const auto& st = rtc->stats();
+    CHECK(st.expected_returns == kTicks);
+    CHECK(st.actual_returns == kTicks);
+    CHECK(st.ticks_no_chunk == 0);
+    CHECK(st.ticks_not_ready == 0);
+    CHECK(st.ticks_expired == 0);
+    CHECK(st.ticks_stale == 0);
+    CHECK(st.ticks_late == 0);
+    CHECK(st.ticks_invalid == 0);
+    CHECK(st.ticks_clock_backwards == 0);
+    CHECK(st.chunks_accepted == 109);
+    CHECK(st.chunks_rejected_late == 0);
+    CHECK(st.chunks_rejected_old == 0);
+    CHECK(st.chunks_rejected_invalid == 0);
+    CHECK(st.last_generation == 109);
+    CHECK(st.first_age_ns == 80 * kPeriodNs);
+    CHECK(st.max_age_ns == 999 * kPeriodNs);  // 每块末步 980ms 采样、999ms 仍在用
+    CHECK(st.last_applied_ns == 100079 * kPeriodNs);
+    CHECK(st.steps_applied == 5000);  // 108 块 × 46 步 + 末块第 4..35 步（32 步）
+    CHECK(st.held_ticks == 0);
+    CHECK(det_rt::malloc_guard::allocations() == 0);  // 有效路径 10 万拍零堆分配
+    CHECK(det_rt::malloc_guard::violations() == 0);
+
+    // 附加证据：拒收路径（旧代次 / NaN / 迟到）同样零分配；主宣称仍是上面的有效路径。
+    det_rt::malloc_guard::reset();
+    det_rt::malloc_guard::lock();
+    std::uint64_t reject_returns = 0;
+    Rtc::Chunk old_chunk{};
+    make_chunk_at(old_chunk, 0);
+    old_chunk.generation = 1;  // 旧代次
+    rtc->publish(old_chunk);
+    reject_returns += rtc->tick(100080 * kPeriodNs, kPeriodNs, 0, out) ? 1U : 0U;
+    Rtc::Chunk bad{};
+    make_chunk_at(bad, 0);
+    bad.generation = 110;
+    bad.start_ns = 99360 * kPeriodNs;
+    bad.infer_start_ns = bad.start_ns;
+    bad.ready_ns = bad.start_ns + 80 * kPeriodNs;
+    bad.q[3][1] = std::nanf("");  // NaN
+    rtc->publish(bad);
+    reject_returns += rtc->tick(100081 * kPeriodNs, kPeriodNs, 0, out) ? 1U : 0U;
+    Rtc::Chunk late{};
+    make_chunk_at(late, 0);
+    late.generation = 111;
+    late.start_ns = 0;
+    late.infer_start_ns = 0;
+    late.ready_ns = 57 * kPeriodNs;  // 50 步 × 20ms 覆盖 1s，57ms ready 尚早；把步长改小才迟到
+    late.step_period_ns = kPeriodNs;  // 50 步 × 1ms = 50ms；57ms ready → 迟到
+    rtc->publish(late);
+    reject_returns += rtc->tick(100082 * kPeriodNs, kPeriodNs, 0, out) ? 1U : 0U;
+    det_rt::malloc_guard::unlock();
+
+    CHECK(reject_returns == 3);  // 三拍都由仍在有效期内的旧块继续供指令
+    CHECK(rtc->stats().chunks_rejected_old == 1);
+    CHECK(rtc->stats().chunks_rejected_invalid == 1);
+    CHECK(rtc->stats().chunks_rejected_late == 1);
+    CHECK(det_rt::malloc_guard::allocations() == 0);
+    CHECK(det_rt::malloc_guard::violations() == 0);
 }
 
 #define RUN(fn)                          \
@@ -1015,6 +1703,12 @@ int main() {
     RUN(test_triple_buffer_stress);
     RUN(test_jerk_limiter);
     RUN(test_rtc_controller);
+    RUN(test_time_contract_50hz);
+    RUN(test_late_chunk_rejected);
+    RUN(test_old_generation_and_invalid_chunks);
+    RUN(test_timeout_and_clock_backwards);
+    RUN(test_continuous_vs_outage_timeline);
+    RUN(test_paper_exercise_ages);
     RUN(test_kv_pool);
     RUN(test_kv_cow);
     RUN(test_graph_partition);

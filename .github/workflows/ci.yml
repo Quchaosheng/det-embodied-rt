@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 31 组不变量测试
+      - name: 编译 + 跑 37 组不变量测试（470 条 CHECK + 34 条 CHECK_NEAR）
         run: CXX=clang++ ./build.sh
 
       - name: 打印基准表（Linux 数字，非 Orin）
@@ -27,6 +27,9 @@ jobs:
 
       - name: 端到端决策链（预算 → 准入 → 分区 → 量化 → 门禁 → 控制环）
         run: ./build/det_rt_pipeline_demo
+
+      - name: 时间契约两条时间线（持续供给 vs 中途断供，确定性仿真）
+        run: ./build/det_rt_timeline_demo
 
       - name: UMA 带宽实测（Linux 上数字才可信）
         run: ./build/det_rt_uma_bench 4 2

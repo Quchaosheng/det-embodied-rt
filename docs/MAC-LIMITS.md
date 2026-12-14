@@ -1,17 +1,24 @@
 # Mac 上能做什么、不能做什么
 
+> **当前状态（2026-12-14，Linux 已复跑）**：仓库现在在 Ubuntu 24.04 x86_64 + clang 18 上验证：
+> `./build.sh` 通过 **37 组 / 470 条 `CHECK`（另有 34 条 `CHECK_NEAR`，共 504 个断言点）**；
+> `det_rt_demo`、`det_rt_pipeline_demo`、`det_rt_timeline_demo`、`det_rt_bench` 可跑；
+> `tools/build_guard.sh` 的 `LD_PRELOAD` 拦截在 Linux 自测通过（`SELFTEST PASS`）。
+> 下面关于 Mac 的表格是历史记录；当前机器是 Linux，仍缺 NVIDIA 驱动、CUDA/TRT 与 Orin 板。
+
 直接回答"我这台 Mac 是不是就做不了"：**能做的已经全做完了，不能做的不是 Mac 的锅，是缺硬件**。
 
 ## 能在 Mac 上做（已全部完成）
 
 | 事情 | 状态 | 证据 |
 |---|---|---|
-| C++20 编译 + 全部测试 | ✅ | `./verify_all.sh`，13 组 / 78 条断言 |
+| C++20 编译 + 全部测试 | ✅ | `./build.sh`：37 组 / 470 条 `CHECK`（+34 条 `CHECK_NEAR`）；Linux 已复跑 |
 | 端到端 demo（30Hz 引擎 → 1kHz 控制环 → ESTOP） | ✅ | `./build/det_rt_demo` 3 秒跑完 |
+| 时间契约两条时间线（确定性仿真） | ✅ | `./build/det_rt_timeline_demo`；`test_continuous_vs_outage_timeline` |
 | 静态显存规划、三缓冲、Jerk 限幅、四态看门狗 | ✅ | 都是纯算法/并发，不需要硬件 |
 | 7 跳因果 DAG、证据门禁、时钟回归、Perfetto JSON | ✅ | `./build/rtopt_cli --synthetic` |
 | 1kHz 抖动压测（chaos_bench） | ✅ | macOS 上跑得通，只是走 QoS 而非 SCHED_FIFO |
-| **内存带宽实测（UMA 争抢）** | ✅ | `det_rt_uma_bench`：M5 单线程 88.6 GB/s、4 线程饱和 115.4 GB/s，可复现 |
+| **内存带宽实测（UMA 争抢）** | ✅ | 历史 M5 数字：单线程 88.6 GB/s、4 线程饱和 115.4 GB/s；当前 Linux x86_64 可重跑，数字不同，不混用 |
 | **Roofline 定界 / 放置决策** | ✅ | 纯算法，`test_roofline` / `test_placement` |
 | 简历 PDF（2 页、文字层） | ✅ | Pages 导出 |
 | 构建脚本、CI 配置、文档、验收脚本 | ✅ | `audit.sh` / `verify_all.sh` |
@@ -25,7 +32,7 @@
 | eBPF 探针编译与加载 | macOS 没有 BTF、没有 libbpf 内核接口 | 任意 Linux（sudo） |
 | `perf_event_open` 读 LLC Miss | macOS 没有这个 syscall | 任意 Linux |
 | `V4L2` / `dma-buf` | 没有 V4L2 子系统 | Linux + 摄像头 / Orin / RK3588 |
-| `LD_PRELOAD` 进程级 malloc 拦截 | macOS 的 dyld 插桩在初始化阶段会崩（已实测） | 任意 Linux |
+| `LD_PRELOAD` 进程级 malloc 拦截 | macOS 的 dyld 插桩在初始化阶段会崩（已实测）；Linux 版已在 `tools/` 包含，本机 Ubuntu 24.04 自测通过 | Linux（当前机器已实测） |
 | Rust 控制面 | 本机没装 rustc（可以装） | 装了 rust 的任意机器 |
 | Orin 真机数字 | 没板子 | Jetson AGX Orin |
 

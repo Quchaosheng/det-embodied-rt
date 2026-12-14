@@ -18,11 +18,13 @@ mkdir -p build
 "$CXX" "${FLAGS[@]}" -c src/det_rt_demo.cpp -o build/det_rt_demo.o
 "$CXX" "${FLAGS[@]}" -c src/det_rt_uma_bench.cpp -o build/det_rt_uma_bench.o
 "$CXX" "${FLAGS[@]}" -c src/det_rt_pipeline_demo.cpp -o build/det_rt_pipeline_demo.o
+"$CXX" "${FLAGS[@]}" -c src/det_rt_timeline_demo.cpp -o build/det_rt_timeline_demo.o
 
 "$CXX" build/malloc_guard.o build/test_core.o -o build/test_core -pthread
 "$CXX" build/malloc_guard.o build/det_rt_bench.o -o build/det_rt_bench -pthread
 "$CXX" build/malloc_guard.o build/det_rt_demo.o -o build/det_rt_demo -pthread
 "$CXX" build/malloc_guard.o build/det_rt_uma_bench.o -o build/det_rt_uma_bench -pthread
 "$CXX" build/malloc_guard.o build/det_rt_pipeline_demo.o -o build/det_rt_pipeline_demo -pthread
+"$CXX" build/malloc_guard.o build/det_rt_timeline_demo.o -o build/det_rt_timeline_demo -pthread
 
 ./build/test_core

@@ -14,9 +14,24 @@
 
 代价：中间值会被覆盖（对"要最新指令"的控制环是特性，不是缺陷）。
 
-## 3. 为什么新块要从 `delay_steps` 开始（前缀冻结）
+## 3. 为什么按实际应用时刻选步（取代 `delay_steps` 钳位）
 
-推理耗时 10ms、控制周期 1ms，意味着新块回来时控制环已经把旧块的前 10 步执行掉了。若从新块第 0 步开始，机器人会被拽回 10ms 前的姿态——真机上表现为一次可听见的顿挫。所以 `cursor_` 初值 = `latency / period`。
+策略动作步长 `step_period_ns` 与伺服周期 `servo_period_ns` 是两件事。第 `s` 步覆盖
+`[start + s·P, start + (s+1)·P)`；伺服拍只是在这个区间里采样。`tick()` 每次按
+`s = floor((now - start) / P)` 选步：
+
+- 推理 10ms、策略/伺服都是 1ms：`ready=10ms` 时从第 10 步开始（旧实现 `delay_steps=10` 的结果碰巧相同）；
+- 50Hz 策略、50 步/块、步长 20ms、推理 80ms：`ready=80ms` 时从第 4 步开始——`80/20=4` 个策略间隔、
+  `80/1=80` 个控制节拍；丢掉已经过期的 0–3 步，但**不丢整块**，也不从第 0 步重放；
+- 块带显式有效期 `[start, start + steps·P + hold_last_ns)`。默认 `hold_last_ns=0`：50Hz 例的末步只覆盖
+  `980–1000ms`，`1000ms` 起过期 fail-closed，旧块不可无限复用、末项不无限保持；
+- **末项钳位不代表仍有效**：50 步 × 1ms、延迟 57ms 的块，`ready=57ms` 已超过 `end=50ms`，旧实现把
+  `delay_steps` 钳到 49 并返回末项；新实现按 `late` 拒收整块，`out` 不被写。
+
+完整契约、80/100/120/140ms 纸上练习与持续供给/中途断供两条时间线见
+[ACTION-CONTRACT.md](ACTION-CONTRACT.md)。`test_time_contract_50hz` / `test_late_chunk_rejected` /
+`test_old_generation_and_invalid_chunks` / `test_continuous_vs_outage_timeline` 等回归覆盖旧 bug；
+`det_rt_timeline_demo` 以虚拟时间打印两条时间线与拒收矩阵。
 
 ## 4. 为什么过渡基准是"切换瞬间的指令"而不是"上一拍输出"
 
@@ -24,7 +39,10 @@
 
 ## 5. 为什么 fail-closed 而不是"尽力而为"
 
-控制环只有两种合法输出：可执行的指令，或者明确的"没有指令"。后者由上层转入阻尼刹停。因此 `tick()` 在无块 / 超时 / 时间戳倒挂时返回 false，绝不返回上一次的指令假装正常——静默复用旧指令在真机上等于失联。
+控制环只有两种合法输出：可执行的指令，或者明确的"没有指令"。后者由上层转入阻尼刹停。
+因此 `tick()` 在无块 / 未就绪 / 块到期 / 超时 / 迟到 / 旧代次 / NaN·Inf / 时间戳倒挂时返回 `false`，
+且**不写 `out`**，绝不返回上一次的指令或末项假装正常——静默复用旧指令在真机上等于失联。
+拒收原因与拍级失败原因分别计数，见 `Stats`；被拒收的新块不打断仍在有效期内的旧块，旧块过期后没有任何兜底。
 
 ## 6. 已知上限（写在这里，避免面试被问穿）
 
@@ -32,4 +50,8 @@
 - `PagedKvPool` 的前缀索引是线性扫（块数上百以内够用），上千块要换哈希；共享前缀块只读，写新 token 前必须显式分配新块（没有 copy-on-write）。
 - `JerkLimiter` 是二阶跟踪 + 加速度变化率钳制，带速度前馈但**不是时间最优**（Ruckig 那种闭式解）；优点是零依赖、零分配、行为可预测。
 - `sm_partition.hpp` 的 Green Contexts 路径未在本机编译过。
-- 稳态零分配只覆盖 `operator new`；`malloc` 直调要靠 `LD_PRELOAD` 变体（未包含）。
+- 时间契约只支持单一时钟域；跨时钟域对齐/残差不在本实现内。`BlendTicks` 按 `tick()` 调用次数推进，要求按伺服周期调用；不插值，策略步在区间内保持。
+- 零分配口径只覆盖**有效路径**：新 `test_zero_alloc_steady_state` 断言 10 万拍全部返回有效动作
+  （`expected=actual=100000`）时 `operator new=0`；旧测试固定 `ready_ns` 实际只有约 51 拍有效。
+  门禁只拦 `operator new`（含对齐版）；`malloc` 直调由 `tools/` 的 `LD_PRELOAD` 变体在 Linux 上单独自测通过，默认构建不启用。
+- 测试/demo 都是确定性仿真的虚拟时间；没有真实 VLA 模型，也没有 Orin/板端数字。

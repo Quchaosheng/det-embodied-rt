@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <numeric>
 #include <vector>
 
@@ -30,7 +31,11 @@ constexpr std::uint64_t kPeriodNs = 1000000ULL;  // 1kHz
 // 由帧号确定性地造一批动作块，保证每次跑出来一样
 void make_chunk(Rtc::Chunk& c, std::uint64_t frame) {
     c.generation = frame + 1;
-    c.infer_start_ns = frame * 33 * kPeriodNs;
+    c.source_frame_id = frame;
+    c.start_ns = frame * 33 * kPeriodNs;   // 观测采集 / 动作参考时刻
+    c.step_period_ns = kPeriodNs;          // 1kHz 策略：每步 1ms，50 步覆盖 50ms
+    c.steps = 50;
+    c.infer_start_ns = c.start_ns;
     c.ready_ns = c.infer_start_ns + 10 * kPeriodNs;
     for (std::size_t s = 0; s < 50; ++s) {
         for (std::size_t j = 0; j < 14; ++j) {
@@ -156,7 +161,7 @@ int main() {
 
         // 控制环真的跑一拍
         rtc.publish(chunk);
-        const bool ok = rtc.tick(chunk.ready_ns, kPeriodNs, 50 * kPeriodNs, cmd);
+        const bool ok = rtc.tick(chunk.ready_ns, kPeriodNs, 0, cmd);
         if (ok) ++control_ok;
 
         if (f < 8 || squeezed) {
@@ -185,7 +190,11 @@ int main() {
     std::printf("  量化最大往返误差 %.6f（上界 %.6f）\n", worst_quant_err,
                 det_rt::quant_error_bound(det_rt::choose_quant_params(ref_actions)));
     std::printf("  门禁            Pass %zu / Fail %zu\n", parity_pass, parity_fail);
-    std::printf("  控制环          成功 %zu 拍\n", control_ok);
+    const auto& rtc_stats = rtc.stats();
+    std::printf("  控制环          成功 %zu 拍（expected %llu / actual %llu，末代次 %llu）\n",
+                control_ok, static_cast<unsigned long long>(rtc_stats.expected_returns),
+                static_cast<unsigned long long>(rtc_stats.actual_returns),
+                static_cast<unsigned long long>(rtc_stats.last_generation));
     std::printf("  批处理 miss     FIFO %zu / EDF %zu（批次数 %zu / %zu）\n", fifo.missed, edf.missed,
                 fifo.batches.size(), edf.batches.size());
     std::printf("  端到端 P99      %.1f us（各段相加口径 %.1f us）\n",

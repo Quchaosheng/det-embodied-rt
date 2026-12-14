@@ -6,11 +6,13 @@
 ## 0. 出发前（本机，5 分钟）
 
 ```bash
-cd ~/Desktop/oss && ./verify_all.sh     # 必须全绿，否则别上板
+cd <oss 根目录> && ./verify_all.sh      # 必须全绿，否则别上板（或至少 ./det-embodied-rt/build.sh）
 ```
 
-记下本机对照数据（M5）：`./det-embodied-rt/build/det_rt_bench` 输出的 arena 压缩率与
-稳态单拍。上板后要跟这组数对比，而不是跟别人 README 比。
+记下本机对照数据（当前验证机：Ubuntu 24.04 x86_64 + clang 18；M5 的旧数字只作历史）：
+`./det-embodied-rt/build/det_rt_bench` 输出的 arena 压缩率、稳态单拍（持续供给）、
+最大信息年龄，以及 `det_rt_timeline_demo` 的 expected/actual。上板后要跟这组数对比，
+而不是跟别人 README 比。
 
 ## 1. 板子环境自检（15 分钟）
 
@@ -38,9 +40,11 @@ cmake --build build-orin -j"$(nproc)"
 改用 `-DDET_RT_ENABLE_CUDA=OFF` 继续跑后面所有步骤（SM 切片留到 Thor 或 x86 + 12.4）。
 
 ```bash
-ctest --test-dir build-orin -V          # 期望 10/10 通过
+ctest --test-dir build-orin -V          # 期望 37 组核心测试全过（ctest 1/1）
 ./build-orin/det_rt_demo                # 期望跑到 ESTOP_LATCHED
-./build-orin/det_rt_bench               # 记录：arena 压缩率 / 稳态单拍 / 换块平均
+./build-orin/det_rt_timeline_demo       # 期望「时间契约自检通过」（确定性仿真）
+./build-orin/det_rt_pipeline_demo       # 期望「决策链自检通过」
+./build-orin/det_rt_bench               # 记录：arena 压缩率 / 稳态单拍（持续供给） / 换块平均 / 最大信息年龄
 ```
 
 ## 3. 接真引擎（2–4 小时，可跳）
@@ -48,7 +52,7 @@ ctest --test-dir build-orin -V          # 期望 10/10 通过
 `examples/tensorrt_engine/` 里有 `TensorRtEngine : IEngine` 的实现（**本机未编译过**）。
 流程：
 
-1. 在 x86 工作站把 SmolVLA 导成 ONNX（固定 batch=1、固定形状），`trtexec --fp16` 生成 `.engine`；
+1. 在 x86 工作站把公开模型导成 ONNX（固定 batch=1、固定形状；先 ACT 基线，后续再考虑 SmolVLA），`trtexec --fp16` 生成 `.engine`；
 2. 把 `.engine` 拷到板子（注意：TensorRT 版本必须与生成端一致，否则反序列化直接失败）；
 3. 按 `examples/tensorrt_engine/README.md` 把 `det_rt_demo` 的引擎换成 `TensorRtEngine`；
 4. 跑 `det_rt_demo`，看 `chunks` 与 `fail_closed` 是否仍然符合预期（推理慢了会多丢块，正常）。
@@ -101,13 +105,13 @@ sudo ./loader/robo_loader  # 打印 ringbuf 事件（先跑 10 秒看有没有�
 
 ## 7. 回来改哪里
 
-1. `det-embodied-rt/README.md`：把「本机实测」那节的 M5 数字换成 Orin，注明 `aarch64` + 功耗模式；
+1. `det-embodied-rt/README.md`：把「本机实测」那节的本机（Linux x86_64）数字换成 Orin，注明 `aarch64` + 功耗模式；M5 旧数字与本机 Linux 数字不要混用；
 2. `det-embodied-rt/README.md` 的「没验证的部分」表：删掉已完成的行，保留仍未做的；
 3. 简历第 2 页项目栏：把 `det-embodied-rt` 那两条里的"本机"换成真机数字，**只换有数据的，没测的不写**；
 4. 重出 PDF：`cd 简历 && python3 make_docx.py ...`，用 Pages 导出，再确认 `/Count 2`。
 
 ## 红线
 
-- 板子上不要放任何公司代码、内部模型、内部配置名；只用公开的 SmolVLA 权重。
+- 板子上不要放任何公司代码、内部模型、内部配置名；只用公开权重（先 ACT，后续再考虑 SmolVLA）。
 - 测完把 `.engine`、`vmlinux.h`、日志从仓库删掉再提交（已在 `.gitignore` 里，但确认一下）。
 - 数字对不上就写"未复现"，不要挑一个好看的填进去。

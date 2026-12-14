@@ -1,22 +1,23 @@
 # det-embodied-rt
 
-具身端侧推理运行时：把「低频大模型推理」和「高频硬实时控制」放进同一颗 SoC 里，并且让每一层都**可判定**——显存规划可复现、动作流零堆分配、跨块切换有界、超时必然刹停。
+具身端侧推理运行时：把「低频大模型推理」和「高频硬实时控制」放进同一颗 SoC 里，并且让每一层都**可判定**——显存规划可复现、持续供给的有效动作路径零堆分配、按实际应用时刻选步、跨块切换有界、到期/超时必然 fail-closed。
 
 不是模型转换脚本，也不是 demo 集合：仓库只解决端侧系统层的四个物理瓶颈——显存碎片、拷贝、异步节拍失配、尾延迟不可观测。
 
 ## 定位：只做确定性，不做模型广度
 
 - 不接多模型、不做训练、不做 Web UI、不做模型转换脚本。
-- 只接 1 个 VLA 模型（SmolVLA），换模型只换 `IEngine` 的一个实现。
-- 换来一组可判定的性质：静态显存可复现、稳态 0 分配、跨块跳变有上界、超时必然刹停。
+- 只接 1 个模型：先接公开 ACT 基线（50Hz、100×14 动作块；参考输入/输出与接口映射见交付包的 `act-baseline/`），
+  稳定后再考虑 SmolVLA；换模型只换 `IEngine` 的一个实现。
+- 换来一组可判定的性质：静态显存可复现、持续供给有效路径 10 万拍 0 堆分配、动作块按实际时刻选步、跨块跳变有上界、到期/超时必然 fail-closed。
 
-## 分层（4 层，每层都能单独验证）
+## 分层（每层都能单独验证）
 
 | 层 | 职责 | 代码 | 怎么验证 |
 |---|---|---|---|
 | 接入层 | 一帧观测：帧号 + 硬件时间戳（真机换成 `V4L2`/`dma-buf` 句柄） | `engine.hpp` 的 `ObsFrame` | **未实现**，需板端 |
 | 引擎层 | 观测 → 动作块；只管延迟与抖动，不碰控制环 | `IEngine` / `SyntheticEngine` | `./build/det_rt_demo` |
-| 衔接层 | 前缀冻结 + 8 拍余弦过渡 + 超时 fail-closed | `rtc_controller.hpp` + `triple_buffer.hpp` | demo + `test_rtc_controller` |
+| 衔接层 | 时间契约（策略步长 vs 伺服周期、按实际时刻选步、有效期/迟到/乱序/NaN 计数）+ 8 拍余弦过渡 + fail-closed | `rtc_controller.hpp` + `triple_buffer.hpp` | `det_rt_timeline_demo` + `test_time_contract_50hz` 等 7 组 |
 | 执行安全层 | 三阶 Jerk 限幅 + 四态看门狗（急停锁存） | `jerk_limiter.hpp` + `safety_fsm.hpp` | demo + 2 组测试 |
 | 资源层 | 静态显存规划、Prefix-KV 复用、分位数、零分配门禁 | `liveness_arena.hpp` 等 4 个 | 4 组测试 |
 
@@ -29,14 +30,15 @@
 ```
 det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
   引擎发块      : 45 块（10ms 推理 + 0~2ms 抖动，1.5s 后停发）
-  控制环        : 3000 拍，有效 1504 拍，fail-closed 1496 拍
+  控制环        : 3000 拍，有效 2442 拍，fail-closed 558 拍（expected 3000 / actual 2442）
+  时间契约      : 接受 45 块 / 拒收 0（late 0, old 0, invalid 0），末代次 45，末步 49，最大信息年龄 999.9 ms
   包络实测      : max|a| = 6.00 rad/s^2（限 6.0）  max|Δa|/dt = 60.0 rad/s^3（限 60）
   末态          : ESTOP_LATCHED（锁存需显式 acknowledge）
   acknowledge() : 成功复位
 ```
 
-引擎线程 1.5 秒后停发，控制环靠旧块继续跑，超时后整条链路自己走到 `ESTOP_LATCHED`——
-这不是断言，是真跑出来的状态机迁移。
+一次代表性墙钟运行（数字会有少量波动）。引擎线程 1.5 秒后停发，控制环靠旧块在自己声明的有效期内继续跑；
+旧块到期（不是靠"末项保持"）后整条链路自己走到 `ESTOP_LATCHED`——这不是断言，是真跑出来的状态机迁移。
 
 ```
         ┌──────────── 启动期一次 ────────────┐
@@ -45,33 +47,82 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
         └────────────────┬───────────────────┘
                          ▼
  [推理线程 10–30Hz] ──WaitFreeTripleBuffer──► [控制线程 1kHz]
-   Chunk{gen, t_start, t_ready, q[50][14]}      RtcController
-                         │                        ├─ 前缀冻结：从 delay_steps 起，不回头
+   Chunk{gen, start_ns, step_period_ns,         RtcController
+         steps, ready_ns, q[50][14]}             ├─ 按实际应用时刻选步 s=floor((now-start)/P)
+                         │                        ├─ 有效期 end=start+steps·P+hold；到 end 即过期
                          │                        ├─ 8 拍余弦过渡：跨块不跳变
-                         │                        └─ 超时 → false（fail-closed）
+                         │                        └─ late/old/invalid/stale/时钟倒挂 → false（fail-closed）
                          ▼
                  SafetySupervisor   NOMINAL → EXTRAPOLATE → DAMPED_BRAKE → ESTOP_LATCHED
                          ▼
                  JerkLimiter  位置/速度/加速度/加加速度四重包络
 ```
 
-## 已验证（本机 `./build.sh`，10/10 通过）
+## 已验证（当前 Linux 本机 `./build.sh`：37 组 / 470 条 `CHECK` + 34 条 `CHECK_NEAR` 全绿）
 
 | 不变量 | 证据 |
 |---|---|
 | 时间重叠的张量永不共用地址 | `test_arena`：8 张量规划后两两检查（时间重叠 ∧ 内存重叠）恒假 |
 | 静态复用真的省显存 | `test_arena`：压缩率 > 50%（bench 实测 83.3%） |
-| 稳态零堆分配 | `test_zero_alloc_steady_state`：10 万拍控制环 `operator new` 违例 = 0 |
+| 零分配只对有效路径宣称 | `test_zero_alloc_steady_state`：50Hz/50 步/20ms、每 920ms 一块的持续供给，10 万拍 `expected=actual=100000`，`operator new=0`；旧固定 `ready_ns` 版本实际只有 51 拍有效，已废弃 |
+| 按实际应用时刻选步 | `test_time_contract_50hz`：80ms ready → 第 4 步；80/100/120/140ms 四步均值 110ms；末步 980–1000ms |
+| 迟到块必须拒收，不返回末项 | `test_late_chunk_rejected`：50 步×1ms、57ms ready → 整块 `late` 拒收，`actual=0`，末项 42 不返回；50Hz ready=1000ms 边界同样拒收 |
+| 末项默认不保持 | `test_time_contract_50hz`：默认 `hold=0` 在 1000ms 过期；显式 `hold_last_ns=20ms` 才保持 20 拍、1020ms 过期 |
+| 持续供给 vs 中途断供 | `test_continuous_vs_outage_timeline`：3000 拍里 actual 2920 / 过期 0 vs actual 1840 / 过期 1080；`expected=actual+no_chunk+expired` |
+| 乱序/旧代次/NaN·Inf 拒收 | `test_old_generation_and_invalid_chunks`：old/invalid 分别计数；旧块仍有效时继续，不被坏块打断 |
+| 超时/时钟倒挂 fail-closed | `test_timeout_and_clock_backwards`：21ms 超时、`now` 回退均返回 `false` 且不写 `out` |
 | 三缓冲不撕裂、不阻塞 | `test_triple_buffer_stress`：20 万次双线程 SPSC，读值单调、末值必达最新 |
-| 前缀冻结 | `test_rtc_controller`：推理 10ms → 首拍输出取第 10 步而非第 0 步 |
-| 跨块切换有界 | `test_rtc_controller`：90 的指令跳变被摊到单拍 < 20 |
-| 超时必然刹停 | `test_rtc_controller`：超时窗口外 `tick()` 返回 false |
+| 跨块切换有界 | `test_rtc_controller`：90 的指令跳变被 8 拍余弦窗口摊到单拍 < 20 |
+| 到期/超时必然刹停 | `test_rtc_controller` / `test_time_contract_50hz`：到有效期终点或超时窗口外 `tick()` 返回 false |
 | 四态看门狗只升不降 | `test_safety_fsm`：只能显式 `acknowledge()` 退出急停锁存 |
 | 三阶包络不越界 | `test_jerk_limiter`：3000 拍内 \|Δa\| ≤ jmax·dt、\|a\| ≤ amax、\|v\| ≤ vmax |
 | 分位数精确 | `test_histogram`：1..1000 的 P50/P99/P99.9 = 501/991/1000 |
 | 每个张量用自己的对齐 | `test_arena_alignment`：4096 / 256 / 默认三种混排，偏移都落在各自边界 |
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
+
+## 时间契约：先回答「动作块到底哪一拍有效」
+
+规划文档 §04 的必须讲清项，完整推导与拒收矩阵见 [docs/ACTION-CONTRACT.md](docs/ACTION-CONTRACT.md)。
+`tick()` 现在按**实际应用时刻**选步，而不是按推理耗时把 cursor 往后挪：
+
+```
+P = step_period_ns（策略步长）   servo = servo_period_ns（伺服周期，1ms）
+s = floor((now - start) / P)     有效期 [start, start + steps·P + hold_last_ns)
+```
+
+50Hz 策略、50 步/块、步长 20ms、伺服 1ms、观测 0ms 采集、推理 80ms：
+
+- 80ms 是 4 个策略间隔、80 个控制节拍；`ready=80ms` 时从**第 4 步**开始，丢掉已过期的 0–3 步，
+  不丢整块、也不从第 0 步重放；
+- 四步在 `80/100/120/140ms` 应用，信息年龄分别为 `80/100/120/140ms`，首次 80ms、均值 **110ms**；
+- 末步覆盖 `980–1000ms`；`1000ms` 起过期 fail-closed，默认 `hold_last_ns=0` **不保持末项**；
+- 50 步 × 1ms、延迟 57ms 的块在 `ready=57ms` 时已越过 `end=50ms` → 整块 `late` 拒收，
+  **绝不把 cursor 钳到 49 返回末项**。
+
+纸上练习「降低推理延迟 vs 缩短每块实际执行长度」的答案（`test_paper_exercise_ages` 断言）：
+
+| 做法 | 首次使用年龄 | 四步年龄 / 均值 | 尾部 |
+|---|---|---|---|
+| 基准 L=80ms, P=20ms, N=50 | 80ms | 80/100/120/140，均值 110ms | 末步 980–1000ms，最坏 999ms |
+| 降低推理延迟 L=80→40ms | **40ms** | **40/60/80/100，均值 70ms** | 仍用完 50 步则末步仍在 980–1000ms |
+| 缩短实际执行长度（只用到第 4 步） | 80ms | **80/100/120/140，均值 110ms 不变** | 尾部降到 159ms；长期均值约 539.5→119.5ms |
+| 缩短块覆盖到 N=4（80ms） | — | — | `ready=80ms == end` → 整块迟到拒收 |
+
+两条时间线（确定性仿真，虚拟时间、无墙钟/随机）：
+
+```bash
+./build/det_rt_timeline_demo
+```
+
+| 时间线 | expected | actual | 说明 |
+|---|---|---|---|
+| A 持续供给（每 920ms 一块，下一块恰在前块到期时 ready） | 3000 | 2920 | 启动 80 拍无块；`80–2999ms` 全有效；过期 0、拒收 0；末代次 4；最大年龄 999ms |
+| B 中途断供（只发前两块） | 3000 | 1840 | 用到 1919ms；`1920–2999ms` 共 1080 拍过期 fail-closed；旧块不复用、末项不保持 |
+
+「下游真的执行了吗」在仓库里的证据是控制环侧计数：`expected/actual returns`、`steps_applied`、
+`last_generation`、`last_step`、`last_applied_ns`，以及 demo 里下游循环收到的有限指令数（= `actual_returns`）。
+真机还需要 Workbench 的采纳/应用/完成与关节反馈；本仓库没有板端数据。
 
 ## 决策链：七个模块串成一次真闭环
 
@@ -85,14 +136,15 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 [1 传输模型] 固定开销 5.0 us + 每字节 5.000e-05 us（等效 20 GB/s）
 [2 图分区  ] 2 段（加速器 2 个算子 / CPU 5 个），估计 281.4 us vs 全 CPU 413.0 us
 
-帧    剩余预算us   准入        量化误   门禁   控制环
-12    4500.0       RunReduced  0.0000   Pass   ok      ← 带宽被挤压，降级
-30    1000.0       Reject      -        -      -       ← 预算不足
+帧    剩余预算us 准入        量化误   门禁   控制环
+12    4500.0      RunReduced  0.0000   Pass   ok      ← 带宽被挤压，降级
+30    1000.0      Reject      -        -      -       ← 预算不足
 
 汇总
   帧数      40（满配 36 / 降级 3 / 拒绝 1）
   量化误差  0.000006（等于理论上界 scale/2）
   门禁      Pass 39 / Fail 0
+  控制环    成功 39 拍（expected 39 / actual 39，末代次 40）
   批处理    FIFO 1 miss / EDF 0 miss
   端到端P99 19000 us（各段相加口径 23000 us，高估 21%）
 ```
@@ -217,15 +269,15 @@ q=0.990  真实端到端=210 ns  各段相加=300 ns  高估 43%
    H2D/D2H 往返 + 计算），在能满足截止时间的方案里挑快的。**搬运成本经常吃掉加速比**，
    这就是 CPU–GPU 协同调度最核心的一句话。`test_placement` 覆盖"大搬运留 CPU"、
    "小搬运大算力上加速器"、"只有 CPU 满足截止时间"、"搬运带宽为 0 的加速器永不选中"。
-3. **`det_rt_uma_bench`**：本机 M5 和 Jetson Orin 同属统一内存（UMA）架构，CPU 与 GPU
-   共享一块 LPDDR，所以**带宽争抢这件事在 Mac 上就能真测**。
+3. **`det_rt_uma_bench`**：早期在 M5 上验证过 UMA 带宽争抢（与 Jetson Orin 同属统一内存架构）。
+   当前验证机是 Ubuntu 24.04 x86_64，可重跑但数字与 M5 不同；下面 M5 数字标为历史记录。
 
 ```bash
 ./build/det_rt_uma_bench            # 默认 4 线程风暴 / 3 秒
 ./build/det_rt_uma_bench 8 3 512    # 8 线程 / 3 秒 / 512 KiB 工作集
 ```
 
-本机一次实跑：
+早期 macOS/M5 一次实跑（历史记录，非当前验证机）：
 
 ```
 [带宽] 单线程 STREAM（64 MiB 缓冲，read+write）
@@ -236,27 +288,36 @@ q=0.990  真实端到端=210 ns  各段相加=300 ns  高估 43%
 [结论] 挤压下反而更快（33%）：这台机器在被压满时升频，DVFS 的收益盖过了带宽争抢的损失
 ```
 
-**诚实结论**：带宽数字（88.6 / 115.4 GB/s）是可复现的；**控制环延迟与"缓存被挤出"的
+**诚实结论**：M5 上的带宽数字（88.6 / 115.4 GB/s）当时可复现；**控制环延迟与"缓存被挤出"的
 测量在 macOS 上不可信**——DVFS 升频与调度器噪声都能盖过争抢效应（同一台机器重复跑
 P99.9 能差一个量级）。要拿到干净对照，必须上 Linux 并把频率钉死：
 `cpupower frequency-set -g performance`。这一点写进了 bench 的输出里，不粉饰。
 
-## 本机实测（macOS 27 / Apple M5，**不是 Orin 数据**）
+## 本机实测（Ubuntu 24.04 x86_64 / clang 18，**不是 Orin 数据**）
 
-`./build/det_rt_bench` 输出（一次代表性运行；同一台机器重复跑会在区间内浮动，见下方读法）：
+`./build/det_rt_bench` 一次代表性运行：
 
 ```
 [arena ] tensors=64  naive=1152.0 MiB  arena=192.0 MiB  compression=83.3%
-[rtc   ] 60000 ticks @1kHz  avg=67.0 ns/tick  最差 1000 拍批均=108.3 ns/tick
+[rtc   ] 60000 ticks @1kHz  avg=673.6 ns/tick  最差 1000 拍批均=826.4 ns/tick
 [rtc   ] 跨块切换单拍最大指令跳变=0.001827 rad（8 拍余弦窗口）
-[triple] 1000000 publish+consume  2.2 ns/op
-[kv    ] 1000000 acquire/release  11.9 ns/op  hit=100.0%  evict=0  cached=48  free=16
+[rtc   ] expected=60000 actual=60000 接受=1818 拒收=0 末代次=1818 最大信息年龄=42.0 ms
+[triple] 1000000 publish+consume  38.9 ns/op
+[kv    ] 1000000 acquire/release  63.1 ns/op  hit=100.0%  evict=0  cached=48  free=16
 [jerk  ] max|da/dt|=56.89 (限 60)  max|a|=4.00 (限 8)  max|v|=1.50 (限 1.5)
-[rtc   ] 稳态单拍（无新块）=5.8 ns/tick
-[alloc ] 稳态 200,000 拍  operator new=0  违例=0
+[rtc   ] 稳态单拍（持续供给，每 33 拍一块）=236.2 ns/tick
+[alloc ] 稳态有效路径 200,000 拍 实际返回=200000  expected=200000  operator new=0  违例=0
 ```
 
-读法：**稳态单拍 5.5–5.8 ns** 是纯控制路径；**avg 61–67 ns/tick** 里混了每 33 拍一次的 2.8KB 动作块拷贝（换块那拍会冲掉 L1，把后续几拍一起拖慢）。机器忙的时候这两个数都会往上走（实测到过 8 / 120），所以别单独引用 avg。
+读法（当前 Linux 机器）：
+
+- 同一二进制连续跑会明显波动：多次实测 avg 674–978 ns/tick、持续供给稳态单拍 152–501 ns/tick、
+  triple 39–52 ns/op、kv 50–63 ns/op。只作相对定位，**不要当性能承诺**；更不要跨机器/跨系统直接比。
+- `avg` 里包含每 33 拍一次的 2.8KB 块拷贝、700 次 `sin` 造块和 700 个浮点有限性校验，
+  不是纯 `tick()` 成本。稳态单拍也按**持续供给**口径（每 33 拍一块），旧版"一块无限复用"的
+  5.8 ns 口径在时间契约下已不成立。
+- 早期 macOS/M5 的历史数字（avg 61–67 ns/tick、triple 2.2 ns/op、kv 11.9 ns/op）与当前 Linux
+  机器整体差一个量级且噪声大，两组数字不能直接对比。
 
 ## 构建
 
@@ -266,7 +327,9 @@ P99.9 能差一个量级）。要拿到干净对照，必须上 Linux 并把频�
 cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 ```
 
-`build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表。
+`build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表；
+`./build/det_rt_timeline_demo` 打印持续供给/中途断供两条时间线与拒收矩阵；
+`./build/det_rt_pipeline_demo` 打印七模块决策链。
 推送到 GitHub 后 `.github/workflows/ci.yml` 会用同一条 `./build.sh` 在 ubuntu-24.04 + clang 上复跑。
 
 ## 没验证的部分（别当成已完成）
@@ -277,7 +340,10 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；`trt_gpu_allocator.hpp` 同样未编译；默认构建里只有替身 `SyntheticEngine` |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
 | `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
-| 进程级 malloc 拦截（`tools/`） | 只有 Linux 路径，**本机未验证**；macOS 的 dyld 插桩与可执行文件自定义 malloc 两条路都试过，均不通（启动期崩溃 / 调用不绑定），已写进 `build_guard.sh` |
+| 进程级 malloc 拦截（`tools/`） | Linux 版 `tools/build_guard.sh` 在本机 Ubuntu 24.04 自测通过（`SELFTEST PASS`）；默认构建不启用；macOS 的 dyld 插桩与自定义 malloc 两条路仍不通（启动期崩溃 / 调用不绑定） |
+| 真实 VLA 模型 / 板端动作执行 | 未做；时间契约、零分配与两条时间线都是确定性仿真或合成引擎 + 墙钟 demo，没有真实关节/任务反馈 |
+| 跨时钟域对齐（仿真/主机/设备时钟） | 未实现；契约只支持单一单调 `now_ns` 域 |
+| 真实引擎接入后的时间契约 | 待接 TensorRT 后复跑 50Hz/57ms 回归与 `det_rt_timeline_demo`；当前 `SyntheticEngine` 只是延迟/抖动替身 |
 
 ## 代码地图
 
@@ -300,9 +366,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/transfer_model.hpp` | 传输成本模型：最小二乘分离固定开销与每字节成本 |
 | `include/det_rt/parity.hpp` | 数值等价门禁：max-abs / max-rel / 余弦三指标，三态判定 |
 | `include/det_rt/action_codec.hpp` | 动作块对称量化：int16 传输省一半带宽，误差有上界 |
-| `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（本机 M5 与 Orin 同为统一内存架构） |
+| `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（历史 M5 与 Orin 同为统一内存架构；当前 Linux x86_64 可重跑，数字不同） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
-| `include/det_rt/rtc_controller.hpp` | 动作块衔接：前缀冻结 / 余弦过渡 / 超时 fail-closed |
+| `include/det_rt/rtc_controller.hpp` | 动作块时间契约：策略步长 vs 伺服周期 / 按实际时刻选步 / 有效期与拒绝计数 / 余弦过渡 |
 | `include/det_rt/triple_buffer.hpp` | Wait-Free SPSC 三缓冲（双方各一次 atomic exchange） |
 | `include/det_rt/jerk_limiter.hpp` | 单关节三阶包络限幅 |
 | `include/det_rt/safety_fsm.hpp` | 四态看门狗，急停锁存需显式复位 |
@@ -311,10 +377,12 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/sm_partition.hpp` | CUDA Green Contexts SM 切片（可选） |
 | `include/det_rt/trt_gpu_allocator.hpp` | `nvinfer1::IGpuAllocator` 适配器：TRT 的每次申请都从 arena 切（**未编译**） |
 | `src/malloc_guard.cpp` | 稳态零分配门禁（拦 `operator new`） |
-| `tests/test_core.cpp` | 31 组不变量测试 |
+| `tests/test_core.cpp` | 37 组不变量测试（470 条 `CHECK` + 34 条 `CHECK_NEAR`） |
 | `src/det_rt_bench.cpp` | 本机基准，产出上面那张表 |
 | `src/det_rt_demo.cpp` | 端到端演示：30Hz 引擎线程 → 1kHz 控制环 → fail-closed |
 | `src/det_rt_pipeline_demo.cpp` | 七模块决策链：传输模型 → 图分区 → 准入 → 量化 → 门禁 → 控制环 |
+| `src/det_rt_timeline_demo.cpp` | 确定性时间线：持续供给 vs 中途断供 + 迟到/旧代次/NaN/hold 拒收矩阵 |
+| `docs/ACTION-CONTRACT.md` | 时间契约：选步/有效期/拒绝矩阵/80-110ms 练习/两条时间线/零分配口径 |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
 | `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |
@@ -325,6 +393,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 
 ## 下一步
 
-1. `DET_RT_ENABLE_CUDA=ON` 在 Linux 上把 `sm_partition.hpp` 编过，补 `cuInit` 失败路径的单测。
+1. 在有 NVIDIA 卡的 Linux 上 `DET_RT_ENABLE_CUDA=ON` 把 `sm_partition.hpp` 编过，补 `cuInit` 失败路径的单测。
 2. 接 TensorRT：`StaticBumpAllocator` 包成 `IGpuAllocator`，把 `plan_static_arena` 的偏移表喂给 `setTensorAddress`。
-3. 租 Orin 跑 `det_rt_bench`，把上面那张表的 M5 数字换成 `aarch64` UMA 数字（含功耗墙）。
+3. 接上真引擎后，用真实采集/推理/交接时间戳复跑 `det_rt_timeline_demo` 与 50Hz/57ms 回归，核对 `start_ns` 是否真的是观测采集时刻。
+4. 租 Orin 跑 `det_rt_bench` 与 `det_rt_uma_bench`，把本机 Linux 数字换成 `aarch64` 实测（含功耗墙），与 M5 历史记录分开标注。
