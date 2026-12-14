@@ -229,7 +229,7 @@ s = floor((now - start) / P)     有效期 [start, start + steps·P + hold_last_
 
 ## 尾延迟预算：为什么不能把各段 P99 相加
 
-实测（`test_latency_budget` 的场景：两段各 1% 的尖峰，且**不在同一帧**）：
+单测构造场景（`test_latency_budget`：两段各 1% 的尖峰，且**不在同一帧**；不是真实模型实测）：
 
 ```
 q=0.500  真实端到端=20 ns   各段相加=20 ns   高估 0%
@@ -353,7 +353,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `include/det_rt/roofline.hpp` | Roofline 定界：算术强度 vs 机器平衡点，判断带宽受限还是算力受限 |
 | `include/det_rt/placement.hpp` | CPU/加速器放置决策：搬运成本 + 启动开销 vs 截止时间 |
 | `include/det_rt/graph_partition.hpp` | 计算图按后端分区（DP + 显存预算修剪），对标 ORT EP / ggml backend sched |
-| `include/det_rt/latency_budget.hpp` | 尾延迟预算：端到端 P99 ≠ 各段 P99 之和（实测高估 43%），按热点帧分解切预算 |
+| `include/det_rt/latency_budget.hpp` | 尾延迟预算：端到端 P99 ≠ 各段 P99 之和（单测构造场景高估 43%），按热点帧分解切预算 |
 | `include/det_rt/ab_test.hpp` | 百分位 bootstrap A/B 检验：判"优化到底有没有效"，不假设正态 |
 | `include/det_rt/sha256.hpp` | FIPS 180-4 的 SHA-256（已知向量自测），给证据链用 |
 | `include/det_rt/replay_verify.hpp` | 确定性回放三态判定：Confirmed / Refuted / InsufficientEvidence |

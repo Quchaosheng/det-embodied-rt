@@ -34,9 +34,12 @@ jobs:
       - name: UMA 带宽实测（Linux 上数字才可信）
         run: ./build/det_rt_uma_bench 4 2
 
+      - name: 进程级 malloc 守卫（Linux LD_PRELOAD 自测，无 root 可跑）
+        run: ./tools/build_guard.sh
+
       - name: 检查没有残留的占位实现
         run: |
-          if grep -rn --include='*.hpp' --include='*.cpp' -E '\bTODO\b|\bFIXME\b' .; then
+          if grep -rn --include='*.hpp' --include='*.cpp' --include='*.c' -E '\bTODO\b|\bFIXME\b' .; then
             echo "发现 TODO/FIXME，提交前必须清掉"
             exit 1
           fi
