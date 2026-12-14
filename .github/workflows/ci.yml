@@ -16,7 +16,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang
 
-      - name: 编译 + 跑 37 组不变量测试（470 条 CHECK + 34 条 CHECK_NEAR）
+      - name: 编译 + 跑 37 组不变量测试 + ACT adapter 单测（470+64 CHECK，34+9 CHECK_NEAR）
         run: CXX=clang++ ./build.sh
 
       - name: 打印基准表（Linux 数字，非 Orin）

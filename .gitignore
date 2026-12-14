@@ -1,4 +1,12 @@
 build/
 build-*/
+third_party/
+models/
 *.o
 *.json
+# fixtures 的 manifest 必须入库（*.json 默认忽略，这里显式放行）；.rgb/.f32 二进制不受影响
+!tests/fixtures/act/manifest.json
+# ACT 模型/引擎产物体积大且与架构绑定，不入库（ONNX 放在 act-baseline/export，引擎在板端生成）
+*.onnx
+*.engine
+*.plan

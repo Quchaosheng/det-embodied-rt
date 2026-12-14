@@ -7,19 +7,53 @@
 ## 定位：只做确定性，不做模型广度
 
 - 不接多模型、不做训练、不做 Web UI、不做模型转换脚本。
-- 只接 1 个模型：先接公开 ACT 基线（50Hz、100×14 动作块；参考输入/输出与接口映射见交付包的 `act-baseline/`），
-  稳定后再考虑 SmolVLA；换模型只换 `IEngine` 的一个实现。
+- 只接 1 个模型：公开 ACT 基线（50Hz、100×14 动作块）。**已接入两条路径**：合成/兼容 `SyntheticEngine`（50×14，回归与压测用）
+  与 **ACT 路径**（raw RGB 480×640 + state 14 → `ActAdapter` 归一化 → `IActEngine`：**ORT C++ CPU 已实测** / **TensorRT 仅板端** → 反归一化 → 100×14）。
+  稳定后再考虑 SmolVLA；换模型只换 `IActEngine`/`IEngine` 的一个实现。
 - 换来一组可判定的性质：静态显存可复现、持续供给有效路径 10 万拍 0 堆分配、动作块按实际时刻选步、跨块跳变有上界、到期/超时必然 fail-closed。
 
 ## 分层（每层都能单独验证）
 
 | 层 | 职责 | 代码 | 怎么验证 |
 |---|---|---|---|
-| 接入层 | 一帧观测：帧号 + 硬件时间戳（真机换成 `V4L2`/`dma-buf` 句柄） | `engine.hpp` 的 `ObsFrame` | **未实现**，需板端 |
-| 引擎层 | 观测 → 动作块；只管延迟与抖动，不碰控制环 | `IEngine` / `SyntheticEngine` | `./build/det_rt_demo` |
-| 衔接层 | 时间契约（策略步长 vs 伺服周期、按实际时刻选步、有效期/迟到/乱序/NaN 计数）+ 8 拍余弦过渡 + fail-closed | `rtc_controller.hpp` + `triple_buffer.hpp` | `det_rt_timeline_demo` + `test_time_contract_50hz` 等 7 组 |
+| 接入层 | 一帧观测：合成 `ObsFrame{frame_id, capture_ns, camera_means[3]}`；ACT `ActObs{raw RGB 480×640 HWC uint8 + raw state[14] + capture_ns}`（真机换 `V4L2`/`dma-buf` 句柄） | `engine.hpp`、`act_adapter.hpp` | 合成路径已跑；**真实 V4L2/dma-buf 未实现**，需板端 |
+| 引擎层 | 观测 → 动作块：合成 50×14 / ACT 100×14（归一化→后端→反归一化）；不碰控制环 | `IEngine`/`SyntheticEngine`、`IActEngine`（`OrtActEngine` / `TrtActEngine`） | `./build/det_rt_demo`；ACT：`./build_act.sh` + `det_rt_act_runner --parity/--benchmark/--timeline/--live` |
+| 衔接层 | 时间契约（策略步长 vs 伺服周期、按实际时刻选步、有效期/迟到/乱序/NaN 计数）+ 8 拍余弦过渡 + fail-closed；三缓冲 latest-wins | `rtc_controller.hpp` + `triple_buffer.hpp` + `act_chunk_to_rtc()` | `det_rt_timeline_demo` + 7 组时间契约测试；ACT：`--timeline` |
 | 执行安全层 | 三阶 Jerk 限幅 + 四态看门狗（急停锁存） | `jerk_limiter.hpp` + `safety_fsm.hpp` | demo + 2 组测试 |
-| 资源层 | 静态显存规划、Prefix-KV 复用、分位数、零分配门禁 | `liveness_arena.hpp` 等 4 个 | 4 组测试 |
+| 资源层 | 静态显存规划、Prefix-KV 复用、分位数、零分配门禁、engine 缓存 | `liveness_arena.hpp` 等 4 个 + `engine_cache.hpp` | 4 组测试 + `det_rt_bench` |
+
+## 架构图
+
+![det 分层架构：合成 50×14 与 ACT 100×14 两条路径共用 1kHz 控制环](docs/diagrams/02-det-architecture.svg)
+
+![时间契约：50Hz/20ms、ACT 100 步、迟到拒收、两条时间线](docs/diagrams/03-time-contract.svg)
+
+> 仓内图源：交付包 `oss/docs/diagrams/src/`（`02-det-architecture.dot`、`03-time-contract.dot`）；本仓 `docs/diagrams/` 为自动复制的 SVG/PNG。
+> 其他相关图：`docs/diagrams/01-system-overview.svg`（系统总览）、`docs/diagrams/05-act-pipeline.svg`（ACT 流水线）、`docs/diagrams/06-board-runflow.svg`（板端流程）。
+> 重绘：`cd oss/docs/diagrams && ./build.sh`。
+
+## ACT 后端与板端入口（本机 ORT CPU 已测；TensorRT 仅板端）
+
+- **ACT 后端**：`include/det_rt/act_{aloha_stats,adapter,engine}.hpp`、`src/act_{ort,trt}_engine.cpp`、`src/det_rt_act_runner.cpp`、`build_act.sh`。
+  数据流：raw RGB 480×640 HWC uint8 + state 14 → 归一化（ImageNet mean/std + eps 1e-8）→ ORT/TensorRT → `actions[1,100,14]` 归一化 →
+  反归一化（x·std+mean，无 eps、不 clip）→ `ActActionChunk`（100×14、20ms/步、2s、hold=0）→ `RtcController<14,100,8>` 1kHz → Safety/Jerk。
+  契约、CLI、JSON schema 与实测数字见 **[docs/ACT-BACKEND.md](docs/ACT-BACKEND.md)**。
+- **一键构建与运行**（本机 ORT）：
+
+  ```bash
+  ./build_act.sh                 # ORT C++（首次自动获取到 third_party/，不入库）→ build-act-ort/ + ctest + parity
+  BIN=./build-act-ort/det_rt_act_runner; MODEL=../act-baseline/export/act_aloha_fp32.onnx; FIX=tests/fixtures/act
+  $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --parity
+  $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --benchmark --iterations 20 --warmup 3
+  $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --timeline --latency-ms 80 --chunks 4
+  $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --live --seconds 5
+  ```
+
+- **TensorRT（板端）**：`./build_act.sh --trt --engine PATH`；engine 必须目标机现场用 `trtexec` 构建（fp32 parity / fp16 perf）。
+  本机无 GPU/CUDA/TensorRT SDK：**未链接、未运行、未做 CMake TRT 全量构建**；仅对 `act_trt_engine.cpp` 做过头文件级编译检查（见 ACT-BACKEND §8）。
+- **板端全流程**：交付包内 [`../board/BOARD-RUNBOOK.md`](../board/BOARD-RUNBOOK.md) 与 `../board/run_board.sh`（00→06）。
+  > 该相对链接**仅在本地交付包 `oss/` 内有效**；本仓库单独推 GitHub 时没有 `board/`，板端步骤看 `docs/ACT-BACKEND.md` §7 或交付包。
+- 产物与边界：ONNX `../act-baseline/export/act_aloha_fp32.onnx`（131.38 MiB，不入库）、fixtures `tests/fixtures/act/`（8 文件，1.88 MB，入库）；`*.onnx`/`*.engine`/`third_party/`/`build-act*/` 已忽略。
 
 ## 跑一遍（3 秒）
 
@@ -58,7 +92,7 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
                  JerkLimiter  位置/速度/加速度/加加速度四重包络
 ```
 
-## 已验证（当前 Linux 本机 `./build.sh`：37 组 / 470 条 `CHECK` + 34 条 `CHECK_NEAR` 全绿）
+## 已验证（当前 Linux 本机 `./build.sh`：37 组 / 470 条 `CHECK` + 34 条 `CHECK_NEAR`，另加 ACT adapter 单测 64 条 `CHECK` + 9 条 `CHECK_NEAR`，全绿；ACT 后端 ORT CPU 另见下）
 
 | 不变量 | 证据 |
 |---|---|
@@ -80,6 +114,7 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
 | 每个张量用自己的对齐 | `test_arena_alignment`：4096 / 256 / 默认三种混排，偏移都落在各自边界 |
 | 前馈真的降低跟踪滞后 | `test_jerk_feedforward`：0.5 rad/s 斜坡上滞后 < 0.02（无前馈约 0.2） |
 | 块表与引用计数 | `test_kv_pool`：同前缀共享块、归零进缓存、满了按 LRU 淘汰 |
+| **ACT 路径（ORT C++ CPU，本机）** | `--parity`：`dataset_ep0_f0` max_abs `4.76837e-07`、`env_seed1000` `7.45058e-07`，cosine `1.0`，`PARITY PASS`（tol 1e-3）；`--benchmark` 20 次单次运行 p50 `51.7ms` / p99 `56.1ms`（同机多次 p50 约 47–56ms、p99 约 49–61ms，随负载波动，见 ACT-BACKEND §5）；`--timeline --latency-ms 80 --chunks 4`：expected `7760` / actual `7680` / no_chunk `80` / expired `0`，first_age `80ms`、max_age `1999ms`、accepted `4/4`、steps_applied `384`；`--live --seconds 5`：ticks `5000`、actual `4922–4957`（98.4–99.1%，多次示例）；`test_act_adapter` 64 CHECK + 9 CHECK_NEAR（[ACT-BACKEND](docs/ACT-BACKEND.md) §5） |
 
 ## 时间契约：先回答「动作块到底哪一拍有效」
 
@@ -99,6 +134,9 @@ s = floor((now - start) / P)     有效期 [start, start + steps·P + hold_last_
 - 末步覆盖 `980–1000ms`；`1000ms` 起过期 fail-closed，默认 `hold_last_ns=0` **不保持末项**；
 - 50 步 × 1ms、延迟 57ms 的块在 `ready=57ms` 时已越过 `end=50ms` → 整块 `late` 拒收，
   **绝不把 cursor 钳到 49 返回末项**。
+- **ACT 路径**：100 步/块、20ms/步、覆盖 `0–2000ms`，`RtcController<14,100,8>`；80ms 就绪同样从**第 4 步**开始，
+  末步 `1980–2000ms`，默认 `hold_last_ns=0` 在 `2000ms` 过期。`--timeline --latency-ms 80 --chunks 4` 实测
+  `expected=7760 / actual=7680 / no_chunk=80 / expired=0`，`first_age=80ms`、`max_age=1999ms`（[ACT-BACKEND](docs/ACT-BACKEND.md) §5.3）。
 
 纸上练习「降低推理延迟 vs 缩短每块实际执行长度」的答案（`test_paper_exercise_ages` 断言）：
 
@@ -330,6 +368,15 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 `build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表；
 `./build/det_rt_timeline_demo` 打印持续供给/中途断供两条时间线与拒收矩阵；
 `./build/det_rt_pipeline_demo` 打印七模块决策链。
+
+**ACT 后端（可选，默认构建不变）**：
+
+```bash
+./build_act.sh                    # ORT C++ CPU：获取/复用 ORT → build-act-ort/ → ctest 3 项 → 自动 parity
+./build_act.sh --trt [--engine PATH --tolerance X]   # 板端：需要系统 TensorRT/CUDA；本机无 CUDA 会明确报错退出 1
+```
+
+`test_act_adapter`（零第三方依赖）默认构建：`./build.sh` 与默认 CMake/ctest 都会跑；`DET_RT_ENABLE_ONNXRUNTIME` 默认 OFF，启用后新增 `det_rt_act_runner`（ORT/TensorRT），核心 37 组回归不变。
 推送到 GitHub 后 `.github/workflows/ci.yml` 会用同一条 `./build.sh` 在 ubuntu-24.04 + clang 上复跑。
 
 ## 没验证的部分（别当成已完成）
@@ -337,13 +384,15 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | 项 | 状态 |
 |---|---|
 | CUDA 12.4+ Green Contexts SM 切片（`sm_partition.hpp`） | 只有 `DET_RT_ENABLE_CUDA=ON` 才编译；本机无 NVIDIA 驱动，**未编译过**，Linux + Orin 上首次构建需核对 CUDA 头文件 |
-| TensorRT 真实引擎 | `examples/tensorrt_engine/` 有实现但**没编过**；`trt_gpu_allocator.hpp` 同样未编译；默认构建里只有替身 `SyntheticEngine` |
+| TensorRT 真实引擎 | **ACT 路径**：`TrtActEngine`（TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3`）代码与板端命令已就绪（[ACT-BACKEND](docs/ACT-BACKEND.md) §6–§8），但本机无 GPU/CUDA/TRT SDK：**未链接、未运行、未做 CMake TRT 全量构建**（仅头文件级编译检查）；旧 `examples/tensorrt_engine/` 与 `trt_gpu_allocator.hpp` 仍未编译 |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
 | `V4L2` / `dma-buf` 零拷贝输入 | 未实现（依赖 Linux 相机栈） |
 | 进程级 malloc 拦截（`tools/`） | Linux 版 `tools/build_guard.sh` 在本机 Ubuntu 24.04 自测通过（`SELFTEST PASS`）；默认构建不启用；macOS 的 dyld 插桩与自定义 malloc 两条路仍不通（启动期崩溃 / 调用不绑定） |
-| 真实 VLA 模型 / 板端动作执行 | 未做；时间契约、零分配与两条时间线都是确定性仿真或合成引擎 + 墙钟 demo，没有真实关节/任务反馈 |
+| 真实 VLA 模型 / 板端动作执行 | ACT 模型已以 ORT CPU 在本机跑通 parity/bench/timeline/live（`ActAdapter` + `RtcController<14,100,8>`），但**尚未与原生 `lerobot-eval` 同 seed 做闭环成功/奖励对照**；没有真机关节/任务反馈；2×3 联合实验未开始 |
+| 真实相机 / dma-buf / CAN | 未实现；ACT 输入目前由 fixtures（raw RGB + state）或板端流程提供，不是真实相机零拷贝 |
+| Orin / 板端 | 未做；无 Orin/TRT 数字；功耗/温频/EMC 未采集 |
 | 跨时钟域对齐（仿真/主机/设备时钟） | 未实现；契约只支持单一单调 `now_ns` 域 |
-| 真实引擎接入后的时间契约 | 待接 TensorRT 后复跑 50Hz/57ms 回归与 `det_rt_timeline_demo`；当前 `SyntheticEngine` 只是延迟/抖动替身 |
+| 真实引擎接入后的时间契约 | 合成路径 50Hz 回归仍由 `SyntheticEngine` 覆盖；ACT 路径用实测 ORT 延迟跑过 `--timeline`/`--live`；**TRT 引擎的 100 步时间线待板端复跑** |
 
 ## 代码地图
 
@@ -369,6 +418,15 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/det_rt_uma_bench.cpp` | UMA 带宽争抢实测（历史 M5 与 Orin 同为统一内存架构；当前 Linux x86_64 可重跑，数字不同） |
 | `include/det_rt/liveness_arena.hpp` | 区间图着色静态显存规划 + 锁死分配器 |
 | `include/det_rt/rtc_controller.hpp` | 动作块时间契约：策略步长 vs 伺服周期 / 按实际时刻选步 / 有效期与拒绝计数 / 余弦过渡 |
+| `include/det_rt/act_aloha_stats.hpp` | ACT 常量与统计量：kActDof=14、kActHorizon=100、3×480×640、20ms、2000ms、eps=1e-8、ImageNet/state/action 统计 |
+| `include/det_rt/act_adapter.hpp` | `ActObs` / `ActActionChunk` / `ActRtcController=RtcController<14,100,8>`；`act_normalize_image/state`、`act_unnormalize_actions`、`act_chunk_to_rtc` |
+| `include/det_rt/act_engine.hpp` | `IActEngine` / `ActEngineBase` / `create_ort_act_engine` / `create_trt_act_engine`；输入校验与计时 |
+| `src/act_ort_engine.cpp` | `OrtActEngine`：ORT C++ CPU provider，按名绑定 image/state → actions，固定 shape/float32 校验 |
+| `src/act_trt_engine.cpp` | `TrtActEngine`：TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3` + pinned host + stream（**仅板端**；本机未链接/运行） |
+| `src/det_rt_act_runner.cpp` | ACT CLI：`--parity / --benchmark / --timeline / --live`，`--json` 输出（schema `det-rt-act-runner/1`） |
+| `tests/test_act_adapter.cpp` | 归一化/反归一化/RTC 适配：64 CHECK + 9 CHECK_NEAR |
+| `build_act.sh` | ACT 后端构建（ORT 自动获取 / `--trt` 板端） |
+| `tests/fixtures/act/` | ACT parity fixtures（8 文件，1.88 MB）：raw RGB + raw state + 已反归一化 expected + manifest |
 | `include/det_rt/triple_buffer.hpp` | Wait-Free SPSC 三缓冲（双方各一次 atomic exchange） |
 | `include/det_rt/jerk_limiter.hpp` | 单关节三阶包络限幅 |
 | `include/det_rt/safety_fsm.hpp` | 四态看门狗，急停锁存需显式复位 |
@@ -383,6 +441,8 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/det_rt_pipeline_demo.cpp` | 七模块决策链：传输模型 → 图分区 → 准入 → 量化 → 门禁 → 控制环 |
 | `src/det_rt_timeline_demo.cpp` | 确定性时间线：持续供给 vs 中途断供 + 迟到/旧代次/NaN/hold 拒收矩阵 |
 | `docs/ACTION-CONTRACT.md` | 时间契约：选步/有效期/拒绝矩阵/80-110ms 练习/两条时间线/零分配口径 |
+| `docs/ACT-BACKEND.md` | ACT 后端：数据流、CLI/JSON schema、本机实测、构建、板端 TRT 步骤与边界 |
+| `docs/diagrams/` | 架构图副本（02 分层、03 时间契约、01 总览、05 ACT 流水线、06 板端流程；由 `oss/docs/diagrams/build.sh` 复制） |
 | `docs/ARCHITECTURE.md` | 设计取舍与已知上限 |
 | `docs/ORIN-CHECKLIST.md` | 上 Orin 板照做的实测清单（含要填的表） |
 | `docs/BATCH-STATUS.md` | 五批交付逐项对账：已完成 / 部分 / 未做 |
@@ -393,7 +453,8 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 
 ## 下一步
 
-1. 在有 NVIDIA 卡的 Linux 上 `DET_RT_ENABLE_CUDA=ON` 把 `sm_partition.hpp` 编过，补 `cuInit` 失败路径的单测。
-2. 接 TensorRT：`StaticBumpAllocator` 包成 `IGpuAllocator`，把 `plan_static_arena` 的偏移表喂给 `setTensorAddress`。
-3. 接上真引擎后，用真实采集/推理/交接时间戳复跑 `det_rt_timeline_demo` 与 50Hz/57ms 回归，核对 `start_ns` 是否真的是观测采集时刻。
-4. 租 Orin 跑 `det_rt_bench` 与 `det_rt_uma_bench`，把本机 Linux 数字换成 `aarch64` 实测（含功耗墙），与 M5 历史记录分开标注。
+1. **板端 TRT**：上 Orin / x86 GPU 后按 [ACT-BACKEND](docs/ACT-BACKEND.md) §7 与交付包 `board/BOARD-RUNBOOK.md` 构建 fp32 parity / fp16 perf engine，
+   跑 `--parity`（1e-3）、`--benchmark`、`--timeline`、`--live`；板端结果回填 `BOARD-EVIDENCE.md`，未实测前不写 TRT/Orin 数字。
+2. **ACT 闭环对齐**：同 seed 对比 det 引擎路径与原生 `lerobot-eval` 的 success/max_reward/视频；再进 2×3 联合实验（见交付包 `act-baseline/README.md` §8）。
+3. **CUDA/Green Contexts**：在有 NVIDIA 卡的 Linux 上 `DET_RT_ENABLE_CUDA=ON` 编过 `sm_partition.hpp`、`trt_gpu_allocator.hpp`，补失败路径单测。
+4. **真实相机/板端**：接 `V4L2`/`dma-buf` 句柄与真实采集/推理/交接时间戳，核对 `start_ns` 是否真为观测采集时刻；跑 Orin `det_rt_bench`/`det_rt_uma_bench`（与 M5 历史记录分开标注）。
