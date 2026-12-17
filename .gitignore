@@ -10,3 +10,7 @@ models/
 *.onnx
 *.engine
 *.plan
+# 闭环仿真运行产物（默认写到 experiments/closed_loop/evidence/；历史 evidence 留在本地交接包）
+experiments/closed_loop/evidence/
+__pycache__/
+*.pyc

@@ -34,15 +34,18 @@
 
 ## ACT 后端与板端入口（本机 ORT CPU 已测；TensorRT 仅板端）
 
-- **ACT 后端**：`include/det_rt/act_{aloha_stats,adapter,engine}.hpp`、`src/act_{ort,trt}_engine.cpp`、`src/det_rt_act_runner.cpp`、`build_act.sh`。
+- **ACT 后端**：`include/det_rt/act_{aloha_stats,adapter,engine}.hpp`、`src/act_{ort,trt}_engine.cpp`、`src/det_rt_act_runner.cpp`、`src/act_runtime_bridge.cpp`、`build_act.sh`。
   数据流：raw RGB 480×640 HWC uint8 + state 14 → 归一化（ImageNet mean/std + eps 1e-8）→ ORT/TensorRT → `actions[1,100,14]` 归一化 →
   反归一化（x·std+mean，无 eps、不 clip）→ `ActActionChunk`（100×14、20ms/步、2s、hold=0）→ `RtcController<14,100,8>` 1kHz → Safety/Jerk。
   契约、CLI、JSON schema 与实测数字见 **[docs/ACT-BACKEND.md](docs/ACT-BACKEND.md)**。
 - **一键构建与运行**（本机 ORT）：
 
   ```bash
-  ./build_act.sh                 # ORT C++（首次自动获取到 third_party/，不入库）→ build-act-ort/ + ctest + parity
-  BIN=./build-act-ort/det_rt_act_runner; MODEL=../act-baseline/export/act_aloha_fp32.onnx; FIX=tests/fixtures/act
+  ./build_act.sh                 # ORT C++（Linux x64/aarch64、macOS arm64/x86_64；首次自动获取到 third_party/，不入库）
+                                 # → build-act-ort/{det_rt_act_runner,det_rt_act_bridge} + ctest + parity
+  BIN=./build-act-ort/det_rt_act_runner; FIX=tests/fixtures/act
+  # ONNX 模型不在仓库：ACT_BASELINE_DIR 或 ../act-baseline、../支撑资料/act-baseline 任一布局自动查找
+  MODEL=../act-baseline/export/act_aloha_fp32.onnx
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --parity
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --benchmark --iterations 20 --warmup 3
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --timeline --latency-ms 80 --chunks 4
@@ -54,6 +57,11 @@
 - **板端全流程**：交付包内 [`../board/BOARD-RUNBOOK.md`](../board/BOARD-RUNBOOK.md) 与 `../board/run_board.sh`（00→06）。
   > 该相对链接**仅在本地交付包 `oss/` 内有效**；本仓库单独推 GitHub 时没有 `board/`，板端步骤看 `docs/ACT-BACKEND.md` §7 或交付包。
 - 产物与边界：ONNX `../act-baseline/export/act_aloha_fp32.onnx`（131.38 MiB，不入库）、fixtures `tests/fixtures/act/`（8 文件，1.88 MB，入库）；`*.onnx`/`*.engine`/`third_party/`/`build-act*/` 已忽略。
+- **常驻推理桥 `det_rt_act_bridge`**：把同一 `ActEngineBase`（ORT/TensorRT）通过 stdin/stdout 二进制协议暴露给外部循环，
+  `experiments/closed_loop/` 的 `--policy-backend ort` 用它让仿真消费 C++ Runtime 输出（实测 fixture parity
+  `max_abs = 9.69e-7`；协议见 [experiments/closed_loop/README.md](experiments/closed_loop/README.md)）。
+  ORT 输入/输出复用的 A/B 实验为**负结果**（无可测收益，改动未保留），记录见
+  [docs/ORT-IO-REUSE-EXPERIMENT.md](docs/ORT-IO-REUSE-EXPERIMENT.md)。
 
 ## 跑一遍（3 秒）
 
@@ -424,6 +432,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/act_ort_engine.cpp` | `OrtActEngine`：ORT C++ CPU provider，按名绑定 image/state → actions，固定 shape/float32 校验 |
 | `src/act_trt_engine.cpp` | `TrtActEngine`：TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3` + pinned host + stream（**仅板端**；本机未链接/运行） |
 | `src/det_rt_act_runner.cpp` | ACT CLI：`--parity / --benchmark / --timeline / --live`，`--json` 输出（schema `det-rt-act-runner/1`） |
+| `src/act_runtime_bridge.cpp` | 常驻 ACT 推理桥：stdin/stdout 二进制协议（READY 握手 + 88B 请求头/RGB + 40B 响应头/100×14 动作），供仿真闭环按帧调用 |
+| `experiments/closed_loop/` | ACT + gym-aloha 仿真闭环：动作块有效期契约、`--policy-backend python|ort`、回归测试（旧 evidence 不入库） |
+| `docs/ORT-IO-REUSE-EXPERIMENT.md` | ORT 输入/输出预分配复用 A/B 实验（macOS arm64 + ORT 1.32.0；负结果，改动已撤销） |
 | `tests/test_act_adapter.cpp` | 归一化/反归一化/RTC 适配：64 CHECK + 9 CHECK_NEAR |
 | `build_act.sh` | ACT 后端构建（ORT 自动获取 / `--trt` 板端） |
 | `tests/fixtures/act/` | ACT parity fixtures（8 文件，1.88 MB）：raw RGB + raw state + 已反归一化 expected + manifest |

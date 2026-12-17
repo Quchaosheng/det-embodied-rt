@@ -1,0 +1,112 @@
+# experiments/closed_loop — ACT + gym-aloha 仿真闭环
+
+把「观测 → 推理 → 动作块 → 按时间应用 → 环境反馈」闭起来的实验脚本。
+2026-12-17 从本地交接包 `项目/支撑资料/experiments/closed_loop/` 迁入本仓库；
+历史 evidence（JSON/MD/视频/图）与图表脚本留在本地，不入库。
+
+> **范围**：ACT（不是 VLA）+ MuJoCo 仿真 + CPU 推理；小样本（n=4~5/组），
+> 只用于验证时间契约/交接策略与方法，不作成功率估计或显著性结论。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `run_closed_loop.py` | 主脚本：`reference`、`2x3`、`jitter`（8 请求）、`jitter4`（4 请求）、`smoke`；JSON/MD/per-step 输出；`--policy-backend python|ort` |
+| `action_handoff.py` | 动作块有效期契约 `[request_tick, request_tick+100)` 与选步纯函数（两种策略共用） |
+| `runtime_worker.py` | 常驻 C++ 运行时客户端：与 `det_rt_act_bridge` 的 stdin/stdout 二进制协议，接口对齐 `PolicyWorker` |
+| `test_action_handoff.py` | 离线回归（纯标准库）：第 99/100/101 拍、跨回合迟到、两种策略；用假环境直接跑 `run_realtime` |
+| `test_runtime_bridge.py` | 端到端（需 numpy + 已构建 bridge + ONNX）：fixture 对齐 PyTorch 参考，并验证 `run_realtime` / `run_simulated` 消费 C++ Runtime 输出 |
+
+## 外部资产（不入库）
+
+仓库不含模型权重、ONNX 或 MuJoCo/LeRobot 依赖。按以下顺序找 ACT baseline 资产目录（含 `snapshot/model` 或 `export/`）：
+
+1. 环境变量 `ACT_BASELINE_DIR`；
+2. `det-embodied-rt` 同级 `../act-baseline`（旧扁平交付包）；
+3. `../支撑资料/act-baseline`（本机交接包布局）；
+4. `det-embodied-rt/act-baseline`。
+
+完整 `reference/2x3/jitter` 需要 ACT venv（torch + lerobot + gym-aloha + mujoco）；
+本仓库只要求 Python 3.9+ 与 numpy 即可跑 `ort` 后端的接线测试。
+
+## 两种推理后端（同一仿真环境分别消费）
+
+```bash
+# 0) 构建 C++ ACT 运行时 + 常驻桥（首次联网获取 ORT C++；ORT 模型路径自动查找，也可 --model / ACT_BASELINE_DIR）
+./build_act.sh
+
+cd experiments/closed_loop
+
+# 1) 参考后端：LeRobot PyTorch 策略（默认；需 ACT venv）
+MUJOCO_GL=egl ../../../支撑资料/act-baseline/.venv/bin/python run_closed_loop.py \
+  --mode smoke --seeds 1000 --out /tmp/closed_loop_python
+
+# 2) C++ Runtime 后端：det_rt_act_bridge → ActEngineBase → OrtActEngine（与 det_rt_act_runner 同一实现）
+MUJOCO_GL=egl ../../../支撑资料/act-baseline/.venv/bin/python run_closed_loop.py \
+  --mode smoke --seeds 1000 --policy-backend ort --threads 1 --out /tmp/closed_loop_ort
+```
+
+`--policy-backend ort` 时 `run_simulated` 与 `run_realtime` 都把同一份观测交给 C++ Runtime：
+raw RGB 480×640 HWC uint8 + raw state[14] → 归一化 → ORT → 反归一化 100×14 → 闭环选步/有效期。
+`--onnx PATH`、`--act-bridge PATH` 可显式指定模型与 bridge（默认 `build-act-ort/det_rt_act_bridge`）。
+输出的 JSON `config` 会记录 `policy_backend` 与 `policy_artifact`，避免两组证据混淆。
+`--threads` 对 python 后端是 torch 线程数，对 ort 后端是 ORT intra-op 线程数；本机 macOS 实测
+ACT 前向 1 线程最快（见 `docs/ORT-IO-REUSE-EXPERIMENT.md`），板端请自行复测。
+
+### C++ 桥协议（`runtime_worker.py` ↔ `src/act_runtime_bridge.cpp`）
+
+启动后第一行文本：`READY <load_ms>`（失败为 `ERROR <msg>`）。之后每个请求：
+88 字节头 `<4sII4xQQ14f>`（magic `DETR`, version=1, flags, frame_id, capture_ns, state[14]）+
+921600 字节 RGB；响应：40 字节头 `<4sII4xQIId>`（magic `ACTR`, status, msg_len, frame_id, steps=100,
+dof=14, infer_ms）+ `status==0` 时 100×14 little-endian float32（反归一化动作）。
+`infer_ms` 为 bridge 内 `engine->infer()` 墙钟耗时；错误帧返回 status=1 + UTF-8 消息，不终止进程。
+
+## 回归测试
+
+```bash
+python3 test_action_handoff.py      # 纯标准库，无需模型/venv；33 checks
+python3 test_runtime_bridge.py      # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
+```
+
+`test_runtime_bridge.py` 已验证的内容（2026-12-17，macOS arm64 + ORT 1.32.0）：
+fixture `env_seed1000` 与 PyTorch 参考 `expected.f32` 的 `max_abs = 9.686e-07 ≤ 1e-3`，同一 bridge 连续
+两次请求结果一致；`ClosedLoopRunner.run_realtime` / `run_simulated` 用真实 bridge + 假环境分别消费
+C++ 动作块（110 步假回合）。
+
+> 边界：本机没有 ACT venv，**未用 MuJoCo 跑完整 `--policy-backend ort` 回合**；上面的端到端测试用
+> 假环境验证接线与数值。完整仿真对比需要在有 ACT venv/模型的机器上补跑并归档 evidence。
+
+## 动作块时间契约
+
+- 50Hz：`TICK_MS=20ms`，块 100 步 = 2s，`hold_last_ns=0`；请求 `start` 后有效区间
+  `[start, start+100)` tick（`start` 为请求 tick）。
+- `timestamped`：按 `step = tick - start` 选步，跳过陈旧前缀；
+- `baseline`：块就绪后从第 0 步顺序执行，到期即丢弃剩余步；
+- 两者共用 `select_step()`：**第 99 拍有效；第 100 拍（恰好到期）与第 101 拍就绪的块一律拒收**，
+  无有效动作时 fail-closed（保持当前观测关节状态），不会把新到的过期块当第 0 步执行。
+- 跨回合迟到（旧请求的块在当前请求窗口内才返回）同样按原 `request_tick` 判过期。
+
+## 指标定义（schema `oss-closed-loop/v2`）
+
+| 指标 | 定义 |
+|---|---|
+| 队列空等 ms | 没有可用动作块（`status == fail_closed`）的 tick 数 × 20 ms |
+| 最长连续空等 ms | 最长连续无有效动作 tick 段 × 20 ms |
+| 有效动作覆盖率 | 已应用步数 / 总 tick 数 |
+| 请求超期数（`inference_overdue_requests`） | 到期前没就绪的请求数：块在 `request_tick+100` 拍及以后才可用，或回合结束时仍在途 |
+| 动作过期拒收块（`expired_chunks_rejected`） | 就绪时已过有效期、整块被拒收的块数 |
+| 无效输出拍数（`invalid_action_ticks`） | 选中动作含 NaN/Inf、退回保持目标的 tick 数 |
+| 控制周期超期拍数（`control_overdue_ticks`） | 实时循环实际唤醒晚于目标 tick 的拍数（`tick_lateness_ms > 0`；仿真模式为 —） |
+
+与 2026-12-15 的 v1 归档相比：删除了与覆盖率互补的 `deadline_violation_rate`；队列空等不再混入
+非有限输出。新运行写 `schema: oss-closed-loop/v2`；旧 evidence 不改写。
+
+## 主要历史结果（python 后端，详见本地交接包 FINDINGS.md）
+
+| 实验 | 结果 |
+|---|---|
+| reference vs 原生 | 成功标记 `[False, True, True]` 3/3 一致 |
+| 2×3 n=5 | 队列空等 baseline 700→820→1024 ms、timestamped 652→872→984 ms；配对差符号翻转 |
+| jitter 8 请求 / 4 请求 | 完整回合 A/B/C 队列空等分别均 640 ms / 320 ms；顺序只改变空等位置，不改汇总（负结果） |
+
+注意：这些历史结果在过期边界修复之前采集，归档保留原值；新边界可能改变个别回合的 `steps_applied`。
