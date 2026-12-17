@@ -560,3 +560,24 @@ trtexec --onnx=../act-baseline/export/act_aloha_fp32.onnx \
   bench/timeline/live → 证据采集（本 runner 的 CLI/JSON 被其调用）。
 - `docs/ARCHITECTURE.md`、仓内 `docs/diagrams/` 与 `../../docs/diagrams/`：架构图（含 ACT pipeline /
   det architecture / time contract / board runflow）。
+
+## 11. 常驻推理桥与仿真接入（2026-12-17）
+
+`det_rt_act_runner` 仍是预检/parity/benchmark/timeline/live CLI；新增 `det_rt_act_bridge`
+（`src/act_runtime_bridge.cpp`，同一 `ActEngineBase`/`IActEngine`）把逐帧推理暴露给外部循环：
+
+- 启动后输出一行 `READY <load_ms>`；之后每次请求 = 88 字节头（`DETR`、version=1、frame_id、
+  capture_ns、raw state[14]）+ 921600 字节 raw RGB；响应 = 40 字节头（`ACTR`、status、msg_len、
+  frame_id、steps=100、dof=14、infer_ms）+ 100×14 float32 反归一化动作（错误时接 UTF-8 消息）。
+- `experiments/closed_loop/runtime_worker.py` 用同一协议实现与 `PolicyWorker` 对齐的
+  `send/poll/recv/infer/close`；`run_closed_loop.py --policy-backend ort` 让仿真时钟与实时两条
+  路径都消费 C++ Runtime 输出（`--policy-backend python` 保留 PyTorch 参考路径）。
+- 2026-12-17 本机 macOS arm64 + ORT 1.32.0 osx-arm64 实测：`./build_act.sh` 构建 runner/bridge
+  成功（4 个 ctest 全过）；`--parity` 两个 fixture `max_abs = 9.53574e-07 / 9.68575e-07`
+  （与 Linux x86 记录同量级）；`test_runtime_bridge.py` 用真实 bridge + 真实 ONNX + 假环境验证
+  `run_realtime` / `run_simulated` 接线通过（11 checks）。
+- 边界：本机没有 ACT PyTorch venv/MuJoCo，**未跑完整仿真回合的 ORT vs python 对照**；
+  TRT 桥未在板端编译/运行。
+- `build_act.sh` 现在按 `uname -s`+`uname -m` 选择 ORT 发行包（linux-x64 / linux-aarch64 /
+  osx-arm64 / osx-x86_64）并检查对应 `.so`/`.dylib`；默认 ONNX 路径按 `ACT_BASELINE_DIR` →
+  `../act-baseline` → `../支撑资料/act-baseline` 自动查找。

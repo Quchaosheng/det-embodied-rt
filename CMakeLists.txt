@@ -69,9 +69,13 @@ target_compile_options(det_rt_timeline_demo PRIVATE -Wall -Wextra -Werror)
 # ---------------------------------------------------------------------------
 if(DET_RT_ENABLE_ONNXRUNTIME OR DET_RT_ENABLE_TENSORRT)
   add_executable(det_rt_act_runner src/det_rt_act_runner.cpp)
-  target_link_libraries(det_rt_act_runner PRIVATE det_rt_core det_rt_malloc_guard pthread)
-  target_compile_options(det_rt_act_runner PRIVATE -Wall -Wextra -Werror)
-  target_include_directories(det_rt_act_runner PRIVATE include)
+  # 常驻推理桥：同一套 ActEngineBase，供 Python 仿真闭环按帧请求（stdin/stdout 二进制协议）。
+  add_executable(det_rt_act_bridge src/act_runtime_bridge.cpp)
+  foreach(act_target det_rt_act_runner det_rt_act_bridge)
+    target_link_libraries(${act_target} PRIVATE det_rt_core det_rt_malloc_guard pthread)
+    target_compile_options(${act_target} PRIVATE -Wall -Wextra -Werror)
+    target_include_directories(${act_target} PRIVATE include)
+  endforeach()
 
   if(DET_RT_ENABLE_ONNXRUNTIME)
     if(NOT EXISTS "${ONNXRUNTIME_ROOT}/include/onnxruntime_cxx_api.h")
@@ -81,13 +85,15 @@ if(DET_RT_ENABLE_ONNXRUNTIME OR DET_RT_ENABLE_TENSORRT)
     endif()
     find_library(ONNXRUNTIME_LIBRARY NAMES onnxruntime
                  PATHS "${ONNXRUNTIME_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-    target_sources(det_rt_act_runner PRIVATE src/act_ort_engine.cpp)
-    target_compile_definitions(det_rt_act_runner PRIVATE DET_RT_HAS_ONNXRUNTIME=1)
-    target_include_directories(det_rt_act_runner PRIVATE "${ONNXRUNTIME_ROOT}/include")
-    target_link_libraries(det_rt_act_runner PRIVATE "${ONNXRUNTIME_LIBRARY}")
-    set_target_properties(det_rt_act_runner PROPERTIES
-                          BUILD_RPATH "${ONNXRUNTIME_ROOT}/lib"
-                          INSTALL_RPATH "${ONNXRUNTIME_ROOT}/lib")
+    foreach(act_target det_rt_act_runner det_rt_act_bridge)
+      target_sources(${act_target} PRIVATE src/act_ort_engine.cpp)
+      target_compile_definitions(${act_target} PRIVATE DET_RT_HAS_ONNXRUNTIME=1)
+      target_include_directories(${act_target} PRIVATE "${ONNXRUNTIME_ROOT}/include")
+      target_link_libraries(${act_target} PRIVATE "${ONNXRUNTIME_LIBRARY}")
+      set_target_properties(${act_target} PROPERTIES
+                            BUILD_RPATH "${ONNXRUNTIME_ROOT}/lib"
+                            INSTALL_RPATH "${ONNXRUNTIME_ROOT}/lib")
+    endforeach()
   endif()
 
   if(DET_RT_ENABLE_TENSORRT)
@@ -96,13 +102,16 @@ if(DET_RT_ENABLE_ONNXRUNTIME OR DET_RT_ENABLE_TENSORRT)
     else()
       find_path(TENSORRT_INCLUDE_DIR NvInfer.h REQUIRED)
     endif()
-    target_sources(det_rt_act_runner PRIVATE src/act_trt_engine.cpp)
-    target_compile_definitions(det_rt_act_runner PRIVATE DET_RT_HAS_TENSORRT=1)
-    target_include_directories(det_rt_act_runner PRIVATE "${TENSORRT_INCLUDE_DIR}")
+    foreach(act_target det_rt_act_runner det_rt_act_bridge)
+      target_sources(${act_target} PRIVATE src/act_trt_engine.cpp)
+      target_compile_definitions(${act_target} PRIVATE DET_RT_HAS_TENSORRT=1)
+      target_include_directories(${act_target} PRIVATE "${TENSORRT_INCLUDE_DIR}")
+    endforeach()
     # CUDA::cudart 与 nvinfer 已由 det_rt_core 的 INTERFACE 链接传入。
   endif()
 
   add_test(NAME det_rt_act_cli_help COMMAND det_rt_act_runner --help)
+  add_test(NAME det_rt_act_bridge_help COMMAND det_rt_act_bridge --help)
 endif()
 
 # ACT Model Adapter 单测零第三方依赖：默认构建/CI 也跑（不加载 ONNX/ORT/TRT）。
