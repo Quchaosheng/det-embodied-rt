@@ -119,10 +119,12 @@ class RuntimeWorker:
         return bytes(buf)
 
     # ---- PolicyWorker-compatible API ----------------------------------
-    def send(self, obs_copy: dict, task: list[str]) -> None:
+    def send(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None) -> None:
         frame_id = self._frame_id
         self._frame_id += 1
-        payload = encode_request(obs_copy, frame_id, time.monotonic_ns())
+        # capture_ns is the observation's acquisition timestamp from the caller.
+        # Do not invent it from send time: that hides observation age.
+        payload = encode_request(obs_copy, frame_id, time.perf_counter_ns() if capture_ns is None else int(capture_ns))
         _write_all(self._in_fd, payload)
         self._pending = frame_id
 

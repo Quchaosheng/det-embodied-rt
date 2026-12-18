@@ -49,6 +49,7 @@ MUJOCO_GL=egl ../../../支撑资料/act-baseline/.venv/bin/python run_closed_loo
 `--policy-backend ort` 时 `run_simulated` 与 `run_realtime` 都把同一份观测交给 C++ Runtime：
 raw RGB 480×640 HWC uint8 + raw state[14] → 归一化 → ORT → 反归一化 100×14 → 闭环选步/有效期。
 `--onnx PATH`、`--act-bridge PATH` 可显式指定模型与 bridge（默认 `build-act-ort/det_rt_act_bridge`）。
+桥默认在 `READY` 前做 1 次零输入预热，避免首个真实请求承担模型冷启动成本（`--warmup 0` 可关闭用于冷启动对照；详见 [`docs/ACT-BACKEND.md`](../../docs/ACT-BACKEND.md) §11）。
 输出的 JSON `config` 会记录 `policy_backend` 与 `policy_artifact`，避免两组证据混淆。
 `--threads` 对 python 后端是 torch 线程数，对 ort 后端是 ORT intra-op 线程数；本机 macOS 实测
 ACT 前向 1 线程最快（见 `docs/ORT-IO-REUSE-EXPERIMENT.md`），板端请自行复测。
@@ -64,7 +65,7 @@ dof=14, infer_ms）+ `status==0` 时 100×14 little-endian float32（反归一�
 ## 回归测试
 
 ```bash
-python3 test_action_handoff.py      # 纯标准库，无需模型/venv；33 checks
+python3 test_action_handoff.py      # 纯标准库，无需模型/venv；35 checks（含 smoke 提前成功判定）
 python3 test_runtime_bridge.py      # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
 ```
 
@@ -73,8 +74,14 @@ fixture `env_seed1000` 与 PyTorch 参考 `expected.f32` 的 `max_abs = 9.686e-0
 两次请求结果一致；`ClosedLoopRunner.run_realtime` / `run_simulated` 用真实 bridge + 假环境分别消费
 C++ 动作块（110 步假回合）。
 
-> 边界：本机没有 ACT venv，**未用 MuJoCo 跑完整 `--policy-backend ort` 回合**；上面的端到端测试用
-> 假环境验证接线与数值。完整仿真对比需要在有 ACT venv/模型的机器上补跑并归档 evidence。
+> 真实 MuJoCo smoke（2026-12-17，macOS arm64 CPU，临时 ACT venv）：`--mode smoke --seeds 1001 --threads 1`
+> 用 ORT 与 Python 两个后端各跑 reference + realtime，均 `SMOKE PASS`（单 seed，非 n=5/非板端）。
+> 另跑 ORT `--mode reference --seeds 1000,1001,1002`：真实 MuJoCo reference 成功标记与历史 native **3/3 一致**。
+> 另完成本地 ORT `--mode 2x3 --seeds 1000,1001,1002,1005,1009 --threads 1` 共 30 个真实实时回合：过期拒收/无效拍/超期请求均为 0，额外延迟↑时队列空等↑、覆盖率↓；成功数小样本不稳定，不作策略/成功率结论。
+> 本地矩阵还包括：Python 2×3 30 回合、ORT 2×3 重复第二批、Python/ORT 各 3 seed reference、ORT jitter4 30 回合（详见同一记录）；同一 ORT 配置两批成功标记仅一致 27/30，实时任务结果不宜跨运行精比。
+> 第二轮本地追加：ORT t1/t4/t8 交错 reference（18 次全 3/3 对齐，运行均值 47.06/46.27/52.90ms，不排名）、Python jitter4（完整回合 A/B/C 皆 320ms/0.96，负结果）、CPU 负载 3 对 smoke（6/6 成功，infer 无负载 65.74ms vs 有负载 95.98ms；一次无负载 tick 迟到离群 846ms，调度迟到无结论）、ORT/Python 实时交错 smoke 各4次（8/8 成功，区间重叠不排名）；全部归档在 `real_mujoco_2026-12-17/`。
+> 记录与原始结果见 [REAL-MUJOCO-SMOKE-2026-12-17.md](REAL-MUJOCO-SMOKE-2026-12-17.md)；
+> `test_runtime_bridge.py` 仍用假环境验证接线/数值/墙钟字段，不能替代真实回合或成功率结论。
 
 ## 动作块时间契约
 
@@ -97,9 +104,14 @@ C++ 动作块（110 步假回合）。
 | 动作过期拒收块（`expired_chunks_rejected`） | 就绪时已过有效期、整块被拒收的块数 |
 | 无效输出拍数（`invalid_action_ticks`） | 选中动作含 NaN/Inf、退回保持目标的 tick 数 |
 | 控制周期超期拍数（`control_overdue_ticks`） | 实时循环实际唤醒晚于目标 tick 的拍数（`tick_lateness_ms > 0`；仿真模式为 —） |
+| 墙钟观测年龄 | 仅实时路径：`apply_ns − obs_done_ns`，其中 `obs_done_ns` 是 `env.reset`/`env.step` 返回观测后的单调时钟；逐拍写 `obs_age_wall_ms`，并汇总 `obs_age_wall_ms_{mean,p95,max}`。与 20 ms tick 逻辑年龄 `age_ms` 分开，包含调度、序列化、IPC 与额外延迟 |
+| 墙钟推理边界 | 仅实时路径：`send_ns`（发出请求前）→ `response_ns`（收到完整响应后），汇总 `infer_wall_ms_{mean,p95,max}`；与 C++ worker 自报 `infer_ms` 的差为 `bridge_roundtrip_overhead_ms_mean`（含 Python 编码、管道与解码） |
 
 与 2026-12-15 的 v1 归档相比：删除了与覆盖率互补的 `deadline_violation_rate`；队列空等不再混入
 非有限输出。新运行写 `schema: oss-closed-loop/v2`；旧 evidence 不改写。
+
+2026-12-17 追加：实时路径新增墙钟时间戳与聚合字段（向后兼容）；旧 `age_ms` 继续表示 tick 逻辑时钟，
+`ready_tick` 在仿真时钟路径仍是人工 `latency_seq` 回放，不能当作真实推理耗时。仿真时钟路径不生成墙钟年龄字段。
 
 ## 主要历史结果（python 后端，详见本地交接包 FINDINGS.md）
 

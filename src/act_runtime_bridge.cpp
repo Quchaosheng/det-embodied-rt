@@ -5,8 +5,9 @@
 //     -> 归一化 -> 后端前向 -> 反归一化 -> 100x14 绝对动作块。
 //
 // 用法：
-//   det_rt_act_bridge --backend ort --model <onnx> [--threads N]
-//   det_rt_act_bridge --backend trt --engine <engine> [--device N]
+//   det_rt_act_bridge --backend ort --model <onnx> [--threads N] [--warmup N]
+//   det_rt_act_bridge --backend trt --engine <engine> [--device N] [--warmup N]
+//   默认在 READY 前做 1 次零输入预热（--warmup 0 可关闭，用于冷启动实验）。
 //
 // 协议（主机小端；stdin/stdout 二进制）：
 //   启动后先写一行文本握手：`READY <load_ms>\n`；初始化失败写 `ERROR <msg>\n` 并以 2 退出。
@@ -73,12 +74,13 @@ void usage(std::FILE* out) {
                  "det_rt_act_bridge — 常驻 ACT C++ 推理进程（stdin/stdout 二进制协议）\n"
                  "\n"
                  "用法:\n"
-                 "  det_rt_act_bridge --backend ort --model <onnx> [--threads N]\n"
-                 "  det_rt_act_bridge --backend trt --engine <engine> [--device N]\n"
+                 "  det_rt_act_bridge --backend ort --model <onnx> [--threads N] [--warmup N]\n"
+                 "  det_rt_act_bridge --backend trt --engine <engine> [--device N] [--warmup N]\n"
                  "  det_rt_act_bridge --help\n"
                  "\n"
                  "协议: 启动写一行 `READY <load_ms>`；之后每次请求为 88 字节头 + 921600 字节 RGB，\n"
-                 "响应为 40 字节头 + 100x14 float32（或错误信息）。详见源文件头注释。\n");
+                 "响应为 40 字节头 + 100x14 float32（或错误信息）。默认在 READY 前预热 1 次\n"
+                 "（--warmup 0 关闭），预热失败按启动失败退出。详见源文件头注释。\n");
 }
 
 bool parse_int(const std::string& s, long long& out) {
@@ -92,7 +94,7 @@ bool parse_int(const std::string& s, long long& out) {
 }
 
 int parse_args(int argc, char** argv, std::string& backend, std::string& model, std::string& engine,
-               int& threads, int& device, bool& help) {
+               int& threads, int& device, int& warmup, bool& help) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto need = [&](const std::string& flag, std::string& out) -> bool {
@@ -112,7 +114,7 @@ int parse_args(int argc, char** argv, std::string& backend, std::string& model, 
             if (!need(a, model)) return 2;
         } else if (a == "--engine") {
             if (!need(a, engine)) return 2;
-        } else if (a == "--threads" || a == "--device") {
+        } else if (a == "--threads" || a == "--device" || a == "--warmup") {
             std::string value;
             if (!need(a, value)) return 2;
             long long v = 0;
@@ -122,8 +124,10 @@ int parse_args(int argc, char** argv, std::string& backend, std::string& model, 
             }
             if (a == "--threads") {
                 threads = static_cast<int>(v);
-            } else {
+            } else if (a == "--device") {
                 device = static_cast<int>(v);
+            } else {
+                warmup = static_cast<int>(v);
             }
         } else {
             std::fprintf(stderr, "error: unknown argument '%s'\n", a.c_str());
@@ -153,8 +157,9 @@ int main(int argc, char** argv) {
     std::string engine_path;
     int threads = 0;
     int device = 0;
+    int warmup = 1;  // 默认把首个前向的冷启动成本放在 READY 之前
     bool help = false;
-    const int parse_rc = parse_args(argc, argv, backend, model, engine_path, threads, device, help);
+    const int parse_rc = parse_args(argc, argv, backend, model, engine_path, threads, device, warmup, help);
     if (parse_rc != 0) {
         usage(stderr);
         return parse_rc;
@@ -193,6 +198,27 @@ int main(int argc, char** argv) {
                     (backend == "ort" ? model : engine_path).c_str(), err.c_str());
         std::fflush(stdout);
         return 2;
+    }
+
+    // 预热一次完整 infer（含归一化/后端/反归一化），避免首个真实请求承担
+    // ORT/TRT 首次前向初始化成本。仍走同一 ActEngineBase，不改变数值配置。
+    if (warmup > 0) {
+        std::vector<std::uint8_t> warmup_rgb(kRgbBytes, 0);
+        ActObs warmup_obs{};
+        warmup_obs.frame_id = 0;
+        warmup_obs.capture_ns = 0;
+        warmup_obs.rgb = warmup_rgb.data();
+        warmup_obs.width = det_rt::kActImageWidth;
+        warmup_obs.height = det_rt::kActImageHeight;
+        warmup_obs.state.fill(0.0F);
+        for (int i = 0; i < warmup; ++i) {
+            ActActionChunk warmup_chunk{};
+            if (!engine->infer(warmup_obs, warmup_chunk)) {
+                std::fprintf(stderr, "act_runtime_bridge: warmup inference failed: %s\n",
+                             engine->stats().last_error.c_str());
+                return 2;
+            }
+        }
     }
     std::printf("READY %.3f\n", engine->stats().load_ms);
     std::fflush(stdout);

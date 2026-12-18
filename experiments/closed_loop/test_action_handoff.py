@@ -165,6 +165,17 @@ def test_runner_wiring() -> None:
                   summary["inference_overdue_requests"] >= 1)
 
 
+def test_smoke_validation() -> None:
+    _install_stubs()
+    import run_closed_loop as cl
+
+    ref_ok = [{"seed": 1001, "success": True}]
+    early_success = [{"name": "smoke", "steps": 234, "chunks_requested": 3, "terminated": True}]
+    check("smoke: early task-success termination accepted", cl.smoke_failures(ref_ok, early_success, 400) == [])
+    early_stop = [{"name": "smoke", "steps": 2, "chunks_requested": 1, "terminated": False}]
+    check("smoke: unexplained early stop rejected", len(cl.smoke_failures(ref_ok, early_stop, 400)) == 1)
+
+
 def main() -> int:
     # 第 99 拍仍有效，第 100 拍（恰好到期）与第 101 拍必须 fail-closed。
     for strategy in ("baseline", "timestamped"):
@@ -210,6 +221,7 @@ def main() -> int:
         check("unknown strategy rejected", False)
 
     test_runner_wiring()
+    test_smoke_validation()
 
     print(f"ALL PASS ({PASS} checks)")
     return 0

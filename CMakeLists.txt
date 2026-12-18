@@ -119,3 +119,15 @@ add_executable(test_act_adapter tests/test_act_adapter.cpp)
 target_link_libraries(test_act_adapter PRIVATE det_rt_core pthread)
 target_compile_options(test_act_adapter PRIVATE -Wall -Wextra -Werror)
 add_test(NAME det_rt_act_adapter COMMAND test_act_adapter)
+
+# 跨环境（CUA/RUA）技能执行运行时单测：header-only、零第三方依赖、确定性 fake backend，默认构建/CI 也跑。
+add_executable(test_skill_runtime tests/test_skill_runtime.cpp)
+target_link_libraries(test_skill_runtime PRIVATE det_rt_core)
+target_compile_options(test_skill_runtime PRIVATE -Wall -Wextra -Werror)
+add_test(NAME det_rt_skill_runtime COMMAND test_skill_runtime)
+
+# SkillRuntime 的行协议可执行入口：供 Workbench 前端后端用真实 C++ 运行时执行 CUA/RUA 请求。
+add_executable(det_rt_skill_runner src/det_rt_skill_runner.cpp)
+target_link_libraries(det_rt_skill_runner PRIVATE det_rt_core)
+target_compile_options(det_rt_skill_runner PRIVATE -Wall -Wextra -Werror)
+add_test(NAME det_rt_skill_runner_help COMMAND det_rt_skill_runner --help)

@@ -210,6 +210,11 @@ def _worker_main(conn, model_dir: str, threads: int, worker_cpus: list[int] | No
     try:
         cfg = _Cfg.from_pretrained(model_dir)
         policy = _Policy.from_pretrained(model_dir, config=cfg).eval()
+        # The worker feeds CPU numpy inputs through the preprocessor.  On hosts
+        # with MPS, LeRobot auto-selects MPS at load time and then fails when the
+        # preprocessed tensors stay on CPU; pin the baseline policy to CPU so the
+        # reference backend matches the declared CPU / ORT comparison.
+        policy = policy.to("cpu")
         pre, post = _mk(policy_cfg=cfg, pretrained_path=model_dir)
 
         def _infer(obs, task):
@@ -273,7 +278,8 @@ class PolicyWorker:
         if not msg or msg[0] != "ready":
             raise RuntimeError(f"policy worker failed: {msg}")
 
-    def send(self, obs_copy: dict, task: list[str]) -> None:
+    def send(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None) -> None:
+        del capture_ns  # Python worker does not carry capture_ns across the pipe.
         self.parent.send((obs_copy, task))
 
     def poll(self, timeout: float = 0.0) -> bool:
@@ -450,6 +456,7 @@ class ClosedLoopRunner:
     def run_realtime(self, cfg: EpisodeConfig) -> dict:
         env = self._env(cfg.episode_length)
         obs, info = env.reset(seed=[cfg.seed])
+        obs_done_ns = time.perf_counter_ns()
         task = list(env.call("task_description"))
         records: list[dict] = []
         chunks: list[dict] = []
@@ -477,10 +484,15 @@ class ClosedLoopRunner:
             if tick in request_ticks:
                 if pending is None and current is None:
                     obs_copy = {key: val.copy() for key, val in obs.items() if isinstance(val, np.ndarray)}
-                    self.worker.send(obs_copy, task)
+                    send_ns = time.perf_counter_ns()
+                    if getattr(self, "policy_backend", "python") == "ort":
+                        self.worker.send(obs_copy, task, capture_ns=obs_done_ns)
+                    else:
+                        self.worker.send(obs_copy, task)
                     requests_sent += 1
                     pending = {"request_tick": tick, "chunk": None, "infer_ms": None, "ready_wall": None,
-                               "error": None, "overdue": False}
+                               "error": None, "overdue": False, "obs_done_ns": obs_done_ns,
+                               "send_ns": send_ns, "response_ns": None}
                 else:
                     missed_requests += 1
 
@@ -489,6 +501,7 @@ class ClosedLoopRunner:
                 if msg[0] == "ok":
                     pending["chunk"] = msg[1]
                     pending["infer_ms"] = float(msg[2])
+                    pending["response_ns"] = time.perf_counter_ns()
                     pending["ready_wall"] = time.perf_counter() + cfg.extra_ms / 1000.0
                 else:
                     pending["error"] = msg[1]
@@ -502,6 +515,10 @@ class ClosedLoopRunner:
                     "ready_tick": tick,
                     "latency_ms": round((tick - pending["request_tick"]) * TICK_MS, 3),
                     "infer_ms": round(pending["infer_ms"], 3),
+                    "obs_done_ns": pending["obs_done_ns"],
+                    "send_ns": pending["send_ns"],
+                    "response_ns": pending["response_ns"],
+                    "accepted_ns": time.perf_counter_ns(),
                     "extra_ms": cfg.extra_ms,
                     "chunk": pending["chunk"],
                     "baseline_idx": 0,
@@ -552,12 +569,13 @@ class ClosedLoopRunner:
                 status = "invalid_action"
 
             obs_next, reward, term, trunc, info = env.step(action[None].astype(np.float32))
+            apply_ns = time.perf_counter_ns()
             r = float(reward[0])
             succ = bool(info.get("is_success", [False])[0])
             next_state = obs_next["observation.state"][0]
             tracking = float(np.mean(np.abs(action - next_state)))
             age = round((tick - current["request_tick"]) * TICK_MS, 3) if (status == "applied" and current is not None) else None
-            records.append({
+            record = {
                 "tick": tick,
                 "status": status,
                 "request_tick": current["request_tick"] if current is not None else None,
@@ -567,8 +585,18 @@ class ClosedLoopRunner:
                 "success": succ,
                 "tracking_error_proxy": round(tracking, 6),
                 "tick_lateness_ms": round(lateness_ms, 3),
-            })
+            }
+            if status == "applied" and current is not None:
+                # Wall-clock observation age is separate from the 20 ms tick
+                # logical age. The wall value exposes scheduling/serialization
+                # delay that the tick counter can hide.
+                record["apply_ns"] = apply_ns
+                record["obs_age_wall_ms"] = round(
+                    (apply_ns - current["obs_done_ns"]) / 1e6, 3
+                )
+            records.append(record)
             obs = obs_next
+            obs_done_ns = time.perf_counter_ns()
             terminated = bool(term[0])
             truncated = bool(trunc[0])
             tick += 1
@@ -609,6 +637,20 @@ class ClosedLoopRunner:
         success = any(r["success"] for r in records)
         success_ticks = [r["tick"] for r in records if r["success"]]
         infer_ms = [c["infer_ms"] for c in chunks if c.get("infer_ms") is not None]
+        wall_ages = [r["obs_age_wall_ms"] for r in applied if r.get("obs_age_wall_ms") is not None]
+        infer_wall_ms = [
+            (c["response_ns"] - c["send_ns"]) / 1e6
+            for c in chunks
+            if c.get("send_ns") is not None and c.get("response_ns") is not None
+        ]
+        bridge_overhead_ms = [
+            wall - c["infer_ms"]
+            for c, wall in (
+                (c, (c["response_ns"] - c["send_ns"]) / 1e6)
+                for c in chunks
+                if c.get("infer_ms") is not None and c.get("send_ns") is not None and c.get("response_ns") is not None
+            )
+        ]
         lateness = [r["tick_lateness_ms"] for r in records if "tick_lateness_ms" in r]
         tracking = [r["tracking_error_proxy"] for r in applied]
         # 队列空等只统计「没有可用动作块」的 tick；非有限输出单独计 invalid_action_ticks。
@@ -675,10 +717,17 @@ class ClosedLoopRunner:
             "obs_age_mean_ms": mean_or_none(ages),
             "obs_age_p95_ms": round_or_none(pct(ages, 0.95)),
             "obs_age_max_ms": round_or_none(max(ages)) if ages else None,
+            "obs_age_wall_ms_mean": mean_or_none(wall_ages),
+            "obs_age_wall_ms_p95": round_or_none(pct(wall_ages, 0.95)),
+            "obs_age_wall_ms_max": round_or_none(max(wall_ages)) if wall_ages else None,
             "infer_ms_mean": mean_or_none(infer_ms),
             "infer_ms_p50": round_or_none(pct(infer_ms, 0.50)),
             "infer_ms_p95": round_or_none(pct(infer_ms, 0.95)),
             "infer_ms_max": round_or_none(max(infer_ms)) if infer_ms else None,
+            "infer_wall_ms_mean": mean_or_none(infer_wall_ms),
+            "infer_wall_ms_p95": round_or_none(pct(infer_wall_ms, 0.95)),
+            "infer_wall_ms_max": round_or_none(max(infer_wall_ms)) if infer_wall_ms else None,
+            "bridge_roundtrip_overhead_ms_mean": mean_or_none(bridge_overhead_ms),
             "tick_lateness_mean_ms": mean_or_none(lateness),
             "tick_lateness_p95_ms": round_or_none(pct(lateness, 0.95)),
             "tick_lateness_max_ms": round_or_none(max(lateness)) if lateness else None,
@@ -690,6 +739,13 @@ class ClosedLoopRunner:
                     "latency_ms": c.get("latency_ms"),
                     "requested_latency_ms": c.get("requested_latency_ms"),
                     "infer_ms": c.get("infer_ms"),
+                    "obs_done_ns": c.get("obs_done_ns"),
+                    "send_ns": c.get("send_ns"),
+                    "response_ns": c.get("response_ns"),
+                    "accepted_ns": c.get("accepted_ns"),
+                    "infer_wall_ms": round_or_none(
+                        (c["response_ns"] - c["send_ns"]) / 1e6
+                    ) if c.get("send_ns") is not None and c.get("response_ns") is not None else None,
                     "extra_ms": c.get("extra_ms"),
                     "applied_steps": c.get("applied_steps", 0),
                     "expired": bool(c.get("expired")),
@@ -746,9 +802,10 @@ def episodes_for(mode: str, seeds: list[int], episode_length_400: int = 400, epi
                         group=group, phase=phase, note=f"simulated-time latency replay; {reqs} requests ({length * 0.02:.0f} s)",
                     ))
     if mode == "smoke":
-        # one real-time episode only, to keep verify_all fast
+        # one real-time episode only, to keep verify_all fast; name carries the actual seed
+        seed = seeds[0]
         out.append(EpisodeConfig(
-            name="smoke_timestamped_d0_seed1000", mode="realtime", strategy="timestamped", seed=seeds[0],
+            name=f"smoke_timestamped_d0_seed{seed}", mode="realtime", strategy="timestamped", seed=seed,
             episode_length=episode_length_400, extra_ms=0.0, group="smoke", note="smoke",
         ))
     return out
@@ -832,12 +889,16 @@ def paired_2x3(episodes: list[dict]) -> list[dict]:
 
 def render_2x3_md(result: dict) -> str:
     rows = result["aggregates"]["2x3"]
-    seeds_used = result.get("config", {}).get("seeds", [])
+    config = result.get("config", {})
+    seeds_used = config.get("seeds", [])
+    backend = config.get("policy_backend", "unknown")
+    threads = config.get("torch_threads", "unknown")
     n_per = rows[0]["n"] if rows else 0
-    lines = ["# 2×3 固定延迟闭环实验（ACT + gym-aloha，x86 CPU）", ""]
+    lines = ["# 2×3 固定延迟闭环实验（ACT + gym-aloha，仿真）", ""]
+    lines.append(f"> 配置：policy_backend={backend}，threads={threads}；主机/设备信息未自动采集，不由此报告推断。")
     lines.append("> 实时 50Hz 循环（20ms tick；推理在后台线程，世界持续推进）；400 步原生回合；每 2s 请求一块（4 块）；")
     lines.append("> 交接策略 × 额外延迟（在实测推理时间之外另加 0/40/100ms）。无有效动作时 fail-closed：以当前观测关节状态作保持目标。")
-    lines.append("> **这是仿真 + CPU 推理，不是 Orin/TRT/真机；0/40/100ms 是示例点。**")
+    lines.append("> **这是独立仿真回合，不是 Orin/TRT/真机；0/40/100ms 是示例点。**")
     lines.append("")
     lines.append(f"## 分组结果（seeds {seeds_used}，n={n_per}/组）")
     lines.append("")
@@ -903,7 +964,7 @@ def render_2x3_md(result: dict) -> str:
     agg_infer = [r["mean_infer_ms"] for r in rows if r.get("mean_infer_ms") is not None]
     ep_infer = [e["infer_ms_mean"] for e in result["episodes"] if e["mode"] == "realtime" and e["group"] != "smoke" and e.get("infer_ms_mean") is not None]
     infer_txt = f"组均值 {min(agg_infer):.0f}–{max(agg_infer):.0f}ms；逐回合 {min(ep_infer):.0f}–{max(ep_infer):.0f}ms" if agg_infer and ep_infer else "见逐回合表"
-    lines.append(f"- 实时模式下后台推理 {infer_txt}（Python worker + 8 线程）；同步参考随负载/预热约 56–176ms（空载约 56–90ms）；额外 0ms 也有首块等待；这是实际推理耗时与进程/线程调度，不是 0 延迟。")
+    lines.append(f"- 实时模式下后台推理 {infer_txt}（policy_backend={backend}，threads={threads}）；同步参考耗时随模型/主机/负载变化，本报告不混用；额外 0ms 也有首块等待；这是实际推理耗时与进程/线程调度，不是 0 延迟。")
     succ_eps = [e for e in result["episodes"] if e["mode"] == "realtime" and e["group"] != "smoke" and e["success"]]
     if succ_eps:
         ts_steps = sorted(e["steps"] for e in succ_eps if e["strategy"] == "timestamped")
@@ -1050,6 +1111,28 @@ def fairness_check(seqs: dict | None = None) -> dict:
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
+def smoke_failures(ref_eps: list[dict], rt_eps: list[dict], episode_length: int) -> list[str]:
+    """Validate smoke mode without assuming a realtime episode always runs all ticks.
+
+    An environment can terminate early on task success; that is a valid run as
+    long as at least one chunk was requested and the episode ended normally.
+    """
+    failures: list[str] = []
+    for e in ref_eps:
+        native = NATIVE_N3.get(e["seed"])
+        if native != e["success"]:
+            failures.append(
+                f"SMOKE FAIL: reference seed {e['seed']} success={e['success']} native={native}"
+            )
+    for e in rt_eps:
+        completed_normally = e["steps"] == episode_length or bool(e.get("terminated"))
+        if e["steps"] < 1 or e["chunks_requested"] < 1 or not completed_normally:
+            failures.append(
+                f"SMOKE FAIL: realtime {e['name']} steps={e['steps']} chunks={e['chunks_requested']}"
+            )
+    return failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["reference", "2x3", "jitter", "jitter4", "all", "smoke"], default="all")
@@ -1185,18 +1268,13 @@ def main() -> int:
 
     if args.mode == "smoke":
         # smoke must pass: reference (if included) matches native, and the realtime episode runs
+        # to its natural end (early task-success termination is valid).
         ref_eps = [e for e in episodes if e["group"] == "reference"]
         rt_eps = [e for e in episodes if e["mode"] == "realtime"]
-        ok = True
-        for e in ref_eps:
-            if NATIVE_N3.get(e["seed"]) != e["success"]:
-                print(f"SMOKE FAIL: reference seed {e['seed']} success={e['success']} native={NATIVE_N3.get(e['seed'])}")
-                ok = False
-        for e in rt_eps:
-            if e["steps"] != args.episode_length or e["chunks_requested"] < 1:
-                print(f"SMOKE FAIL: realtime {e['name']} steps={e['steps']} chunks={e['chunks_requested']}")
-                ok = False
-        if not ok:
+        failures = smoke_failures(ref_eps, rt_eps, args.episode_length)
+        for failure in failures:
+            print(failure)
+        if failures:
             return 1
         print("SMOKE PASS")
     return 0

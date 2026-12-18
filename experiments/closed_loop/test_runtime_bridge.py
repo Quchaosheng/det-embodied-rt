@@ -122,6 +122,26 @@ def main() -> int:
     check("run_realtime(ort): no expired chunk rejected on this run", res_rt["expired_chunks_rejected"] == 0)
     check("run_realtime(ort): tracking proxy finite", isinstance(res_rt["tracking_error_proxy_mean"], float)
           and math.isfinite(res_rt["tracking_error_proxy_mean"]))
+    check(
+        "run_realtime(ort): wall timestamps ordered obs_done <= send <= response",
+        bool(res_rt["chunks"])
+        and all(
+            c["obs_done_ns"] <= c["send_ns"] <= c["response_ns"]
+            for c in res_rt["chunks"]
+            if c.get("response_ns") is not None
+        ),
+    )
+    check(
+        "run_realtime(ort): wall observation-age aggregate recorded separately",
+        isinstance(res_rt["obs_age_wall_ms_mean"], float)
+        and math.isfinite(res_rt["obs_age_wall_ms_mean"])
+        and res_rt["obs_age_wall_ms_mean"] >= 0.0,
+    )
+    check(
+        "run_realtime(ort): wall infer bound is not below reported infer",
+        isinstance(res_rt["infer_wall_ms_mean"], float)
+        and res_rt["infer_wall_ms_mean"] >= res_rt["infer_ms_mean"] - 0.5,
+    )
 
     cfg_sim = cl.EpisodeConfig(name="ort_sim_fake_env", mode="simulated", strategy="timestamped", seed=0,
                                episode_length=110, extra_ms=0.0, latency_seq=[80.0], request_period=100)

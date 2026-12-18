@@ -572,12 +572,31 @@ trtexec --onnx=../act-baseline/export/act_aloha_fp32.onnx \
 - `experiments/closed_loop/runtime_worker.py` 用同一协议实现与 `PolicyWorker` 对齐的
   `send/poll/recv/infer/close`；`run_closed_loop.py --policy-backend ort` 让仿真时钟与实时两条
   路径都消费 C++ Runtime 输出（`--policy-backend python` 保留 PyTorch 参考路径）。
+- 桥支持 `--warmup N`（默认 1，`--warmup 0` 关闭）：在输出 `READY` 前用零输入走一次完整
+  `ActEngineBase::infer()`（归一化→后端→反归一化），预热失败按启动失败退出 2。2026-12-17
+  本机 macOS arm64 / ORT CPU / `--threads 1` / env_seed1000 fixture 实测：改动前 3 个新进程首个真实
+  `infer_ms` = 89.2 / 89.2 / 89.4 ms，稳态中位 wall ≈ 44.1–44.6 ms；默认预热后首请求 = 48.4–55.9 ms，
+  稳态 `infer_ms` 中位 ≈ 44.6–44.9 ms；对照 `--warmup 0` 首请求仍为 90.6 ms。代价是 `READY`
+  握手（以及 `RuntimeWorker.load_s`）等量增加约一次前向的启动时间，**不减少稳态计算**，也不是任务效果证据。
 - 2026-12-17 本机 macOS arm64 + ORT 1.32.0 osx-arm64 实测：`./build_act.sh` 构建 runner/bridge
-  成功（4 个 ctest 全过）；`--parity` 两个 fixture `max_abs = 9.53574e-07 / 9.68575e-07`
+  成功（5 个 ctest 全过，含 skill runtime）；`--parity` 两个 fixture `max_abs = 9.53574e-07 / 9.68575e-07`
   （与 Linux x86 记录同量级）；`test_runtime_bridge.py` 用真实 bridge + 真实 ONNX + 假环境验证
-  `run_realtime` / `run_simulated` 接线通过（11 checks）。
-- 边界：本机没有 ACT PyTorch venv/MuJoCo，**未跑完整仿真回合的 ORT vs python 对照**；
-  TRT 桥未在板端编译/运行。
+  `run_realtime` / `run_simulated` 接线通过（14 checks；新增真实墙钟时间戳顺序、`obs_age_wall_ms_mean` 聚合与 `infer_wall_ms_mean` 下界断言；仍为假环境接线，不是完整 MuJoCo 回合或任务效果证据）。
+- 2026-12-17 真实 MuJoCo smoke（macOS arm64 CPU，MUJOCO_GL=glfw，临时 ACT venv，seed 1001，
+  ORT 与 Python 各一次 `--mode smoke --threads 1`）：两后端 reference+realtime 均成功并 `SMOKE PASS`；
+  ORT 实时回合 234 步/成功，`infer_ms_mean=57.39`、`obs_age_wall_ms_mean=951.75`，Python 实时 237 步/成功、
+  `infer_ms_mean=103.40`、`obs_age_wall_ms_mean=975.78`。同次修复了 smoke 把“成功提前终止”误判失败、
+  以及 Apple Silicon 上 Python worker 自动选 MPS 导致 CPU 张量报错（显式 `policy.to("cpu")`）。
+  另跑 `--mode reference --seeds 1000,1001,1002 --policy-backend ort --threads 1`：真实 MuJoCo reference 成功标记
+  `[False, True, True]` 与历史 native **3/3 一致**（步数 400/241/264；历史 native 400/229/281，reward/步数不逐位复现）。
+  另跑一次本地真实 MuJoCo 2×3（`--mode 2x3 --seeds 1000,1001,1002,1005,1009 --policy-backend ort --threads 1`，30 回合）：
+  无过期拒收/无效拍/超期请求；额外延迟升高时队列空等上升、覆盖率下降；成功数不稳定，不作交接策略/成功率结论。
+  以上均为本地小样本 CPU 运行，不能作受控实时性能或成功率结论，详见 [REAL-MUJOCO-SMOKE-2026-12-17.md](../experiments/closed_loop/REAL-MUJOCO-SMOKE-2026-12-17.md)。
+- 边界：本地真实 MuJoCo 实验矩阵已完成并归档（ORT 2×3 两批、Python 2×3、两后端 reference3、两后端 jitter4、ORT 线程 t1/t4/t8 交错 18 次 reference、6 次无/有 CPU 负载 smoke、ORT/Python 实时交错 smoke 各 4 次；详情见同一记录）。
+  关键观察：同配置 ORT 两批成功标记仅一致 27/30（总成功 11/30→8/30），说明共享主机小样本实时任务结果不稳定；线程交错中 t1/t4/t8
+  运行均值约 47.06/46.27/52.90ms 且全部 3/3 reference 对齐，无可宣称胜者；8 个 `yes` 负载下 3 次 smoke infer 均值约 95.98ms vs 无负载 65.74ms
+  （queue 320 vs 213ms），但无负载一次 tick lateness P95 异常 846ms，调度迟到对照无结论；ORT/Python 实时交错 8/8 成功、infer 均值 90.33 vs 99.36ms 区间重叠。
+  以上均为本地共享主机经验，不能外推稳定倍率/后端排名/成功率；尚未做随机交错更多批次、Linux 受控复测或置信区间，TRT/Orin/ROS 2/真机未验证。
 - `build_act.sh` 现在按 `uname -s`+`uname -m` 选择 ORT 发行包（linux-x64 / linux-aarch64 /
   osx-arm64 / osx-x86_64）并检查对应 `.so`/`.dylib`；默认 ONNX 路径按 `ACT_BASELINE_DIR` →
   `../act-baseline` → `../支撑资料/act-baseline` 自动查找。
