@@ -53,9 +53,13 @@ def encode_request(obs: dict, frame_id: int, capture_ns: int) -> bytes:
     return header + np.ascontiguousarray(img).tobytes()
 
 
-def _write_all(fd: int, data: bytes) -> None:
+def _write_all(fd: int, data: bytes, deadline: float | None = None) -> None:
     view = memoryview(data)
     while view:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                raise subprocess.TimeoutExpired("det_rt_act_bridge", 0)
         n = os.write(fd, view)
         view = view[n:]
 
@@ -74,7 +78,11 @@ class RuntimeWorker:
         self._in_fd = self.proc.stdin.fileno()
         self._frame_id = 0
         self._pending: int | None = None
-        line = self._read_line(timeout)
+        try:
+            line = self._read_line(timeout)
+        except (TimeoutError, OSError) as exc:
+            self.close()
+            raise RuntimeError(f"ACT runtime bridge handshake failed: {exc}") from exc
         text = line.decode("utf-8", errors="replace").strip()
         if not text.startswith("READY "):
             message = text
@@ -120,42 +128,89 @@ class RuntimeWorker:
 
     # ---- PolicyWorker-compatible API ----------------------------------
     def send(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None) -> None:
-        frame_id = self._frame_id
-        self._frame_id += 1
         # capture_ns is the observation's acquisition timestamp from the caller.
         # Do not invent it from send time: that hides observation age.
-        payload = encode_request(obs_copy, frame_id, time.perf_counter_ns() if capture_ns is None else int(capture_ns))
-        _write_all(self._in_fd, payload)
-        self._pending = frame_id
+        _write_all(self._in_fd, self._encode_next(obs_copy, task, capture_ns=capture_ns))
 
     def poll(self, timeout: float = 0.0) -> bool:
         return bool(select.select([self._out_fd], [], [], timeout)[0])
 
     def recv(self):
-        header = self._read_exact(RESP_HEADER.size, timeout=180.0)
+        self._check_alive()
+        return self._recv_with_timeout(180.0, None)
+
+    def _recv_with_timeout(self, timeout: float, deadline: float | None):
+        def step_limit(fallback: float) -> float:
+            if deadline is None:
+                return fallback
+            return max(deadline - time.monotonic(), 0.0)
+
+        header = self._read_exact(RESP_HEADER.size, step_limit(timeout))
         magic, status, msg_len, frame_id, steps, dof, infer_ms = RESP_HEADER.unpack(header)
         if magic != RESP_MAGIC:
-            raise RuntimeError(f"bad bridge response magic: {magic!r}")
+            self._fail(f"bad bridge response magic: {magic!r}")
         if self._pending is not None and frame_id != self._pending:
-            raise RuntimeError(f"bridge response frame mismatch: got {frame_id}, pending {self._pending}")
+            self._fail(f"bridge response frame mismatch: got {frame_id}, pending {self._pending}")
         self._pending = None
         if status != 0:
-            message = self._read_exact(msg_len, timeout=30.0).decode("utf-8", errors="replace") if msg_len else "infer failed"
+            message = self._read_exact(msg_len, step_limit(30.0)).decode("utf-8", errors="replace") if msg_len else "infer failed"
             return ("error", message)
         if steps != STEPS or dof != DOF:
-            raise RuntimeError(f"bad bridge output shape: steps={steps} dof={dof}")
-        raw = self._read_exact(steps * dof * 4, timeout=30.0)
+            self._fail(f"bad bridge output shape: steps={steps} dof={dof}")
+        raw = self._read_exact(steps * dof * 4, step_limit(30.0))
         actions = np.frombuffer(raw, dtype="<f4").reshape(steps, dof).copy()
         return ("ok", actions, float(infer_ms))
 
     def infer(self, obs_copy: dict, task: list[str], timeout: float = 30.0) -> tuple[np.ndarray, float]:
-        self.send(obs_copy, task)
-        if not self.poll(timeout):
-            raise TimeoutError("ACT runtime bridge inference timeout")
-        msg = self.recv()
+        # One absolute deadline covers send + wait + header/body read; any failure kills the bridge.
+        deadline = time.monotonic() + timeout
+        try:
+            payload = self._encode_next(obs_copy, task)
+            _write_all(self._in_fd, payload, deadline)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.poll(remaining):
+                raise TimeoutError("ACT runtime bridge inference timeout")
+            self._check_alive()
+            msg = self._recv_with_timeout(max(deadline - time.monotonic(), 0.0), deadline)
+        except subprocess.TimeoutExpired as exc:
+            self._fail(f"ACT runtime bridge send timeout: {exc}")
+        except TimeoutError as exc:
+            self._fail(f"{exc} (bridge terminated)")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._fail(f"ACT runtime bridge failed: {exc}")
         if msg[0] != "ok":
-            raise RuntimeError(msg[1])
+            self._fail(f"ACT runtime bridge: {msg[1]}")
         return msg[1], msg[2]
+
+    def _encode_next(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None) -> bytes:
+        frame_id = self._frame_id
+        payload = encode_request(obs_copy, frame_id, time.perf_counter_ns() if capture_ns is None else int(capture_ns))
+        self._frame_id += 1
+        self._pending = frame_id
+        return payload
+
+    def _check_alive(self):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"ACT runtime bridge process exited with code {self.proc.returncode}")
+
+    def _fail(self, message: str):
+        self._terminate()
+        raise RuntimeError(message)
+
+    def _terminate(self) -> None:
+        """Kill a stuck bridge immediately (timeout path must not wait 5 s)."""
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
     def close(self) -> None:
         try:
@@ -171,3 +226,4 @@ class RuntimeWorker:
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
