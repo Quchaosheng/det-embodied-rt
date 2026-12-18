@@ -11,10 +11,11 @@
 
 | 文件 | 作用 |
 |---|---|
-| `run_closed_loop.py` | 主脚本：`reference`、`2x3`、`jitter`（8 请求）、`jitter4`（4 请求）、`smoke`；JSON/MD/per-step 输出；`--policy-backend python|ort` |
+| `run_closed_loop.py` | 主脚本：`reference`、`2x3`、`jitter`（8 请求）、`jitter4`（4 请求）、`prefetch_ab`、`smoke`；JSON/MD/per-step 输出；`--policy-backend python|ort|trt` |
 | `action_handoff.py` | 动作块有效期契约 `[request_tick, request_tick+100)` 与选步纯函数（两种策略共用） |
 | `runtime_worker.py` | 常驻 C++ 运行时客户端：与 `det_rt_act_bridge` 的 stdin/stdout 二进制协议，接口对齐 `PolicyWorker` |
-| `test_action_handoff.py` | 离线回归（纯标准库）：第 99/100/101 拍、跨回合迟到、两种策略；用假环境直接跑 `run_realtime` |
+| `test_action_handoff.py` | 离线回归（纯标准库）：第 99/100/101 拍、跨回合迟到、两种策略、异步预取；用假环境直接跑 `run_realtime` |
+| `test_runtime_worker_timeout.py` | 实时路径 `send/recv` 期限回归：bridge 不读 stdin（管道写阻塞）、响应体卡住、慢但在期限内成功 |
 | `test_runtime_bridge.py` | 端到端（需 numpy + 已构建 bridge + ONNX）：fixture 对齐 PyTorch 参考，并验证 `run_realtime` / `run_simulated` 消费 C++ Runtime 输出 |
 
 ## 外部资产（不入库）
@@ -46,6 +47,20 @@ MUJOCO_GL=egl ../../../支撑资料/act-baseline/.venv/bin/python run_closed_loo
   --mode smoke --seeds 1000 --policy-backend ort --threads 1 --out /tmp/closed_loop_ort
 ```
 
+### TensorRT 后端（目标 GPU 机器）
+
+`--policy-backend trt` 需要 `--engine PATH`（在目标 GPU 上用 `trtexec` 生成的 engine）与已构建的
+`build-act-trt/det_rt_act_bridge`（`./build_act.sh` 的 TensorRT 分支，或 `--act-bridge` 指定）。
+入口会先校验 engine 文件存在；本机无 CUDA/TensorRT，未实测，仅验证了参数校验与缺省 bridge 的报错路径。
+`--trt-device N` 选 CUDA 设备（默认 0）。`--response-timeout S`（默认 30s，ort/trt 生效）是实时路径
+一次请求从发出到完整响应（头+动作体）的总期限；超时后 bridge 进程被终止并重新拉起，本拍 fail-closed。
+
+```bash
+MUJOCO_GL=glfw ../../../支撑资料/act-baseline/.venv/bin/python run_closed_loop.py \
+  --mode smoke --policy-backend trt --engine /path/to/act_algo.engine --threads 1 \
+  --out /tmp/closed_loop_trt
+```
+
 `--policy-backend ort` 时 `run_simulated` 与 `run_realtime` 都把同一份观测交给 C++ Runtime：
 raw RGB 480×640 HWC uint8 + raw state[14] → 归一化 → ORT → 反归一化 100×14 → 闭环选步/有效期。
 `--onnx PATH`、`--act-bridge PATH` 可显式指定模型与 bridge（默认 `build-act-ort/det_rt_act_bridge`）。
@@ -61,12 +76,17 @@ ACT 前向 1 线程最快（见 `docs/ORT-IO-REUSE-EXPERIMENT.md`），板端请
 921600 字节 RGB；响应：40 字节头 `<4sII4xQIId>`（magic `ACTR`, status, msg_len, frame_id, steps=100,
 dof=14, infer_ms）+ `status==0` 时 100×14 little-endian float32（反归一化动作）。
 `infer_ms` 为 bridge 内 `engine->infer()` 墙钟耗时；错误帧返回 status=1 + UTF-8 消息，不终止进程。
+实时路径（ort/trt）的请求发送与响应读取都带同一个绝对期限 `response_deadline`（单调时钟，默认 30s，
+`--response-timeout` 可调）：900 KiB RGB 请求超过管道缓冲时用非阻塞写 + deadline 防止卡死，
+半包响应也受同一期限约束；超时/进程退出会终止并回收 bridge，下一拍重新拉起，本拍 fail-closed。
+`inference_error_count` / `inference_errors` 记录实时路径的错误事件。
 
 ## 回归测试
 
 ```bash
-python3 test_action_handoff.py      # 纯标准库，无需模型/venv；35 checks（含 smoke 提前成功判定）
-python3 test_runtime_bridge.py      # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
+python3 test_action_handoff.py            # 纯标准库，无需模型/venv；46 checks（含 smoke 提前成功判定、异步预取）
+python3 test_runtime_worker_timeout.py    # 需 numpy；8 checks（send 阻塞写、半包响应、慢但及时）
+python3 test_runtime_bridge.py            # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
 ```
 
 `test_runtime_bridge.py` 已验证的内容（2026-12-17，macOS arm64 + ORT 1.32.0）：
@@ -82,6 +102,24 @@ C++ 动作块（110 步假回合）。
 > 第二轮本地追加：ORT t1/t4/t8 交错 reference（18 次全 3/3 对齐，运行均值 47.06/46.27/52.90ms，不排名）、Python jitter4（完整回合 A/B/C 皆 320ms/0.96，负结果）、CPU 负载 3 对 smoke（6/6 成功，infer 无负载 65.74ms vs 有负载 95.98ms；一次无负载 tick 迟到离群 846ms，调度迟到无结论）、ORT/Python 实时交错 smoke 各4次（8/8 成功，区间重叠不排名）；全部归档在 `real_mujoco_2026-12-17/`。
 > 记录与原始结果见 [REAL-MUJOCO-SMOKE-2026-12-17.md](REAL-MUJOCO-SMOKE-2026-12-17.md)；
 > `test_runtime_bridge.py` 仍用假环境验证接线/数值/墙钟字段，不能替代真实回合或成功率结论。
+
+## 异步预取（`--mode prefetch_ab`，P1 第一版）
+
+`run_realtime` 默认仍是「当前块用完/过期后才发下一次请求」。`--mode prefetch_ab` 在**同一 worker、后端、
+环境与 seed** 下成对跑 baseline（`prefetch=None`）与 async（`prefetch="async"`），只在请求时序上不同：
+async 在当前块到期前 `prefetch_lead_ticks=40` 拍就发出下一块请求（观测与状态取当时的最新值），
+新块的 `request_tick` 是发出请求的那一拍（60、120、…），有效期仍为 `[request_tick, request_tick+100)`；
+响应到达且仍在有效期内就立即替换当前块（旧块记 `chunks_superseded`，不是 `expired`），timestamped
+按 `tick - request_tick` 选步；过期块拒收，无有效动作 fail-closed。每次推理后
+`next_request_tick = tick + 60`（`CHUNK_STEPS - lead`，即 2s 块每 1.2s 发一次请求）。
+
+新增输出 `closed_loop_prefetch_ab.json` / `.md`，字段 `prefetch`、`chunks_superseded`、
+`prefetched_chunks`、`action_jump_l1_{mean,max}` 与配对差 `paired_prefetch_ab`。
+
+本地 CPU ORT 3 seeds × 3 额外延迟 × 2 策略 = 18 回合（2026-12-18，macOS arm64，threads=1，共享主机；
+仅验证机制与接线，不作成功率/显著性结论）：async 的队列空等均值 80/133/200ms，baseline 287/507/713ms；
+有效覆盖率 0.985/0.975/0.964 vs 0.957/0.925/0.894；墙钟观测年龄 P95 1200/1260/1313ms vs 1893ms。
+成功标记 18 回合中 async 9/9、baseline 3/9——小样本且两策略回合长度不同，不据此声称预取提高成功率。
 
 ## 动作块时间契约
 
@@ -104,6 +142,8 @@ C++ 动作块（110 步假回合）。
 | 动作过期拒收块（`expired_chunks_rejected`） | 就绪时已过有效期、整块被拒收的块数 |
 | 无效输出拍数（`invalid_action_ticks`） | 选中动作含 NaN/Inf、退回保持目标的 tick 数 |
 | 控制周期超期拍数（`control_overdue_ticks`） | 实时循环实际唤醒晚于目标 tick 的拍数（`tick_lateness_ms > 0`；仿真模式为 —） |
+| 被替换块（`chunks_superseded`） | 仅 async 预取：新块在旧块仍有效时到达并替换，旧块剩余步不再执行 |
+| 动作跳变 `action_jump_l1_mean` | 相邻两拍执行动作的平均 L1 距离（`mean(abs(action−prev_action))`），仅实时路径记录 |
 | 墙钟观测年龄 | 仅实时路径：`apply_ns − obs_done_ns`，其中 `obs_done_ns` 是 `env.reset`/`env.step` 返回观测后的单调时钟；逐拍写 `obs_age_wall_ms`，并汇总 `obs_age_wall_ms_{mean,p95,max}`。与 20 ms tick 逻辑年龄 `age_ms` 分开，包含调度、序列化、IPC 与额外延迟 |
 | 墙钟推理边界 | 仅实时路径：`send_ns`（发出请求前）→ `response_ns`（收到完整响应后），汇总 `infer_wall_ms_{mean,p95,max}`；与 C++ worker 自报 `infer_ms` 的差为 `bridge_roundtrip_overhead_ms_mean`（含 Python 编码、管道与解码） |
 

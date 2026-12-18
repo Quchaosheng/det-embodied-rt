@@ -73,7 +73,7 @@ class _FakeWorker:
         self.polls = 0
         self.outstanding = False
 
-    def send(self, obs, task):
+    def send(self, obs, task, **_kwargs):
         self.outstanding = True
         self.polls = 0
 
@@ -81,7 +81,7 @@ class _FakeWorker:
         self.polls += 1
         return self.outstanding and self.polls >= self.ready_after_polls
 
-    def recv(self):
+    def recv(self, **_kwargs):
         self.outstanding = False
         return ("ok", [_Arr([0.0] * 14) for _ in range(100)], 1.0)
 
@@ -126,6 +126,7 @@ def _run_realtime(strategy: str, ready_tick: int) -> dict:
 
     cl.TICK_MS = 0.0  # 去掉真实 20ms 睡眠，测试只验证选步与过期边界
     runner = cl.ClosedLoopRunner.__new__(cl.ClosedLoopRunner)
+    runner.response_timeout_s = 30.0
     runner.worker = _FakeWorker(ready_tick)
     runner.per_step_dir = None
     runner.verbose = False
@@ -222,9 +223,122 @@ def main() -> int:
 
     test_runner_wiring()
     test_smoke_validation()
+    test_async_prefetch()
 
     print(f"ALL PASS ({PASS} checks)")
     return 0
+
+
+# --- async prefetch (opt-in) regression -------------------------------------
+class _DelayedWorker:
+    """Ready after `latency_ticks` poll() calls after each send; records every send."""
+
+    def __init__(self, latency_ticks: int):
+        self.ready_after_polls = latency_ticks + 1
+        self.polls = 0
+        self.outstanding = False
+        self.sent = 0
+        self.sent_while_busy = 0
+
+    def send(self, obs, task, **_kwargs):
+        if self.outstanding:
+            self.sent_while_busy += 1
+        self.outstanding = True
+        self.polls = 0
+        self.sent += 1
+
+    def poll(self, timeout):
+        self.polls += 1
+        return self.outstanding and self.polls >= self.ready_after_polls
+
+    def recv(self, **_kwargs):
+        self.outstanding = False
+        return ("ok", [_Arr([float(self.sent)] * 14) for _ in range(100)], 1.0)
+
+    def close(self):
+        pass
+
+
+def _run_prefetch(strategy: str, latency_ticks: int, episode_length: int = 410,
+                  request_period: int = 100) -> tuple[dict, _DelayedWorker, list[dict]]:
+    _install_stubs()
+    import run_closed_loop as cl
+
+    cl.TICK_MS = 0.0
+    runner = cl.ClosedLoopRunner.__new__(cl.ClosedLoopRunner)
+    runner.response_timeout_s = 30.0
+    runner.worker = worker = _DelayedWorker(latency_ticks)
+    runner.per_step_dir = None
+    runner.verbose = False
+    captured: list[dict] = []
+    runner._write_per_step = lambda cfg, records: captured.extend(records)
+    runner._envs = {episode_length: _FakeEnv(episode_length)}
+    cfg = cl.EpisodeConfig(name=f"prefetch_{strategy}_{latency_ticks}", mode="realtime", strategy=strategy,
+                           seed=0, episode_length=episode_length, extra_ms=0.0, request_period=request_period,
+                           prefetch="async")
+    summary = runner.run_realtime(cfg)
+    return summary, worker, captured
+
+
+def test_async_prefetch() -> None:
+    _install_stubs()
+    import run_closed_loop as cl
+
+    # With zero latency the request for chunk B is issued at tick 60 (lead=40 before
+    # chunk A's window ends at 100) while chunk A is still live, and B is applied at once.
+    summary, worker, rec = _run_prefetch("timestamped", latency_ticks=0)
+    request_ticks = [c["request_tick"] for c in summary["chunks"]]
+    check("prefetch: next request issued while current chunk still live",
+          request_ticks[:3] == [0, 60, 120] and worker.sent_while_busy == 0)
+    check("prefetch: tick 60 applies new chunk from request tick 60", rec[60]["status"] == "applied"
+          and rec[60]["request_tick"] == 60 and summary["prefetch"] is True)
+    check("prefetch: superseded chunk counted instead of expired",
+          summary["chunks_superseded"] >= 1 and summary["chunks_expired"] == 0)
+    check("prefetch: no queue-empty ticks when inference finishes in time", summary["fail_closed_ticks"] == 0)
+    check("prefetch: chunk ready at its own request tick",
+          all(c["ready_tick"] == c["request_tick"] for c in summary["chunks"]))
+
+    # A slow inference (120 ticks) overlaps execution of chunk A: the request is
+    # issued at tick 100 but does not arrive before chunk A expires at tick 200.
+    # The old baseline would only request at tick 200; with prefetch the request
+    # went out at tick 100, so a 120-tick latency finishes at tick 220 -> it is
+    # still expired/rejected (no stale action ever applied), but the request
+    # started earlier. This is the "prefetch did not help enough" case.
+    summary, worker, rec = _run_prefetch("timestamped", latency_ticks=120, episode_length=430)
+    check("prefetch slow: no stale chunk ever applied",
+          all(r["status"] == "fail_closed" or r["request_tick"] is not None and r["tick"] < r["request_tick"] + 100
+              for r in rec))
+    check("prefetch slow: chunk B arrived expired and was rejected", summary["expired_chunks_rejected"] >= 1)
+
+    # Mid latency: the async strategy issues chunk B's request while chunk A is still
+    # inside its lifetime (tick 60 < 0+100), so when A expires at tick 100 the request
+    # is already 40 ticks old and B arrives at tick 90... but B's request_tick=60 means
+    # its valid window is [60,160); with 30-tick latency it is applied from tick 90 on.
+    mid_summary, _, mid_rec = _run_prefetch("timestamped", latency_ticks=30, episode_length=300,
+                                            request_period=100)
+    check("prefetch mid: requests issued while current chunk still live",
+          mid_summary["requests_sent"] >= 4 and mid_summary["fail_closed_ticks"] == 30)
+    check("prefetch mid: every applied tick lies inside its chunk's valid window",
+          all(r["status"] != "applied" or r["tick"] < r["request_tick"] + 100 for r in mid_rec))
+    check("prefetch mid: no failure after first chunk arrives",
+          all(r["status"] == "applied" for r in mid_rec if r["tick"] >= 30))
+
+    # Ablation on the same fake worker: without prefetch the same request_period=60 and
+    # 30-tick latency produces more queue-empty ticks (only one request per 60 ticks, no overlap).
+    _install_stubs()
+    runner = cl.ClosedLoopRunner.__new__(cl.ClosedLoopRunner)
+    runner.response_timeout_s = 30.0
+    runner.worker = _DelayedWorker(30)
+    runner.per_step_dir = None
+    runner.verbose = False
+    captured: list[dict] = []
+    runner._write_per_step = lambda cfg, records: captured.extend(records)
+    runner._envs = {300: _FakeEnv(300)}
+    cfg = cl.EpisodeConfig(name="baseline_100", mode="realtime", strategy="timestamped", seed=0,
+                           episode_length=300, extra_ms=0.0, request_period=100, prefetch=None)
+    baseline = runner.run_realtime(cfg)
+    check("prefetch ablation: fewer queue-empty ticks than non-prefetch",
+          mid_summary["fail_closed_ticks"] < baseline["fail_closed_ticks"])
 
 
 if __name__ == "__main__":

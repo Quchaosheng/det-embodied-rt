@@ -187,6 +187,8 @@ class EpisodeConfig:
     group: str = ""
     phase: int = 0
     note: str = ""
+    prefetch: str | None = None  # None = existing behaviour; "async" = request next chunk ahead
+    prefetch_lead_ticks: int = 40  # async: issue the next request this many ticks before current expires
 
 
 # ---------------------------------------------------------------------------
@@ -313,28 +315,41 @@ class PolicyWorker:
 class ClosedLoopRunner:
     def __init__(self, threads: int = 8, verbose: bool = True, per_step_dir: Path | None = None,
                  worker_cpus: list[int] | None = None, policy_backend: str = "python",
-                 onnx_path: str | Path | None = None, bridge_path: str | Path | None = None):
+                 onnx_path: str | Path | None = None, bridge_path: str | Path | None = None,
+                 engine_path: str | Path | None = None, trt_device: int = 0, response_timeout_s: float = 30.0):
         self.threads = threads
         self.verbose = verbose
         self.per_step_dir = per_step_dir
         self.worker_cpus = worker_cpus
         self.policy_backend = policy_backend
-        if policy_backend not in ("python", "ort"):
+        if policy_backend not in ("python", "ort", "trt"):
             raise ValueError(f"unknown policy backend: {policy_backend}")
+        self.bridge_cmd: list[str] | None = None
+        self.response_timeout_s = response_timeout_s
         t0 = time.perf_counter()
-        if policy_backend == "ort":
+        if policy_backend in ("ort", "trt"):
             # 与 det_rt_act_runner 同一套 ActEngineBase；常驻桥按帧收 raw RGB+state。
             from runtime_worker import RuntimeWorker
 
-            bridge = Path(bridge_path) if bridge_path else REPO / "build-act-ort" / "det_rt_act_bridge"
-            onnx = Path(onnx_path) if onnx_path else ONNX_MODEL
-            if not bridge.is_file():
-                raise SystemExit(f"找不到 det_rt_act_bridge: {bridge}（先运行 ./build_act.sh）")
-            if not onnx.is_file():
-                raise SystemExit(f"找不到 ONNX 模型: {onnx}（用 --onnx 指定，或设置 ACT_BASELINE_DIR）")
-            self.worker = RuntimeWorker(
-                [str(bridge), "--backend", "ort", "--model", str(onnx), "--threads", str(threads)]
-            )
+            if policy_backend == "trt":
+                if not engine_path:
+                    raise SystemExit("trt 后端需要 --engine <TensorRT engine>（目标 GPU 上用 trtexec 生成）")
+                engine = Path(engine_path)
+                if not engine.is_file():
+                    raise SystemExit(f"找不到 TensorRT engine: {engine}（用 --engine 指定）")
+                bridge = Path(bridge_path) if bridge_path else REPO / "build-act-trt" / "det_rt_act_bridge"
+                if not bridge.is_file():
+                    raise SystemExit(f"找不到 det_rt_act_bridge: {bridge}（在 CUDA/TensorRT 机器上运行 ./build_act.sh --trt）")
+                self.bridge_cmd = [str(bridge), "--backend", "trt", "--engine", str(engine), "--device", str(trt_device)]
+            else:
+                bridge = Path(bridge_path) if bridge_path else REPO / "build-act-ort" / "det_rt_act_bridge"
+                onnx = Path(onnx_path) if onnx_path else ONNX_MODEL
+                if not bridge.is_file():
+                    raise SystemExit(f"找不到 det_rt_act_bridge: {bridge}（先运行 ./build_act.sh）")
+                if not onnx.is_file():
+                    raise SystemExit(f"找不到 ONNX 模型: {onnx}（用 --onnx 指定，或设置 ACT_BASELINE_DIR）")
+                self.bridge_cmd = [str(bridge), "--backend", "ort", "--model", str(onnx), "--threads", str(threads)]
+            self.worker = RuntimeWorker(self.bridge_cmd)
         else:
             self.worker = PolicyWorker(str(MODEL), threads, worker_cpus=worker_cpus)
         self.load_s = time.perf_counter() - t0
@@ -462,14 +477,19 @@ class ClosedLoopRunner:
         chunks: list[dict] = []
         pending: dict | None = None
         current: dict | None = None
-        request_ticks = set(range(0, cfg.episode_length, cfg.request_period))
+        prefetch = cfg.prefetch == "async"
+        request_ticks = set(range(0, cfg.episode_length, cfg.request_period)) if not prefetch else set()
+        next_request_tick = 0
+        prefetch_lead = max(0, min(cfg.prefetch_lead_ticks, CHUNK_STEPS - 1))
         terminated = truncated = False
         missed_requests = 0
         requests_sent = 0
         overdue_requests = 0
         rejected_expired = 0
+        inference_errors: list[str] = []
         t0 = time.perf_counter()
         tick = 0
+        prev_action = None
         while tick < cfg.episode_length:
             target = t0 + tick * TICK_MS / 1000.0
             now = time.perf_counter()
@@ -481,32 +501,54 @@ class ClosedLoopRunner:
                 current["expired"] = True
                 current = None
 
-            if tick in request_ticks:
-                if pending is None and current is None:
+            want_request = (tick >= next_request_tick) if prefetch else tick in request_ticks
+            if want_request:
+                if pending is None and (current is None or prefetch):
                     obs_copy = {key: val.copy() for key, val in obs.items() if isinstance(val, np.ndarray)}
                     send_ns = time.perf_counter_ns()
-                    if getattr(self, "policy_backend", "python") == "ort":
-                        self.worker.send(obs_copy, task, capture_ns=obs_done_ns)
-                    else:
-                        self.worker.send(obs_copy, task)
+                    response_deadline = time.monotonic() + self.response_timeout_s
+                    send_error = None
+                    try:
+                        if getattr(self, "policy_backend", "python") in ("ort", "trt"):
+                            self.worker.send(obs_copy, task, capture_ns=obs_done_ns, deadline=response_deadline)
+                        else:
+                            self.worker.send(obs_copy, task)
+                    except Exception as exc:
+                        send_error = f"send: {type(exc).__name__}: {exc}"
                     requests_sent += 1
                     pending = {"request_tick": tick, "chunk": None, "infer_ms": None, "ready_wall": None,
-                               "error": None, "overdue": False, "obs_done_ns": obs_done_ns,
-                               "send_ns": send_ns, "response_ns": None}
+                               "error": send_error, "overdue": False, "obs_done_ns": obs_done_ns,
+                               "send_ns": send_ns, "response_ns": None,
+                               "response_deadline": response_deadline}
+                    if prefetch:
+                        # 下一次请求在当前块到期前 prefetch_lead 拍发出（至少间隔 1 拍），
+                        # 让推理与当前块执行重叠。请求拍仍是该块的有效期起点。
+                        next_request_tick = tick + max(1, CHUNK_STEPS - prefetch_lead)
                 else:
-                    missed_requests += 1
+                    if not prefetch:
+                        missed_requests += 1
+                    # prefetch 且 worker 仍忙：不发新请求，也不推进 next_request_tick；
+                    # 待 worker 空闲后的下一拍立即补发。慢推理是传输延迟，不记为调度失败。
 
             if pending is not None and pending["chunk"] is None and pending["error"] is None and self.worker.poll(0):
-                msg = self.worker.recv()
-                if msg[0] == "ok":
-                    pending["chunk"] = msg[1]
-                    pending["infer_ms"] = float(msg[2])
-                    pending["response_ns"] = time.perf_counter_ns()
-                    pending["ready_wall"] = time.perf_counter() + cfg.extra_ms / 1000.0
+                try:
+                    if getattr(self, "policy_backend", "python") in ("ort", "trt"):
+                        msg = self.worker.recv(deadline=pending["response_deadline"])
+                    else:
+                        msg = self.worker.recv()
+                except Exception as exc:
+                    pending["error"] = f"{type(exc).__name__}: {exc}"
                 else:
-                    pending["error"] = msg[1]
+                    if msg[0] == "ok":
+                        pending["chunk"] = msg[1]
+                        pending["infer_ms"] = float(msg[2])
+                        pending["response_ns"] = time.perf_counter_ns()
+                        pending["ready_wall"] = time.perf_counter() + cfg.extra_ms / 1000.0
+                    else:
+                        pending["error"] = msg[1]
 
             if pending is not None and pending["error"] is not None:
+                inference_errors.append(pending["error"])
                 pending = None
 
             if pending is not None and pending["chunk"] is not None and time.perf_counter() >= pending["ready_wall"]:
@@ -529,14 +571,32 @@ class ClosedLoopRunner:
                 # 有效期契约：块只在 [request_tick, request_tick + CHUNK_STEPS) 内可被接收。
                 # 恰好在到期拍就绪的块对所有策略都拒收（fail-closed），不能先接收再判断。
                 if is_chunk_live(pending["request_tick"], tick, CHUNK_STEPS):
-                    current = record
-                    chunks.append(current)
+                    # 预取块按 request_tick 单调递增就绪；早到的下一块（request_tick 更晚）
+                    # 不能顶掉仍在有效期内的 current。若 current 已过期则释放后接收。
+                    if prefetch and current is not None and current is not record:
+                        if pending["request_tick"] > current.get("request_tick", 0):
+                            # 新块替换仍在有效期内的旧块（异步预取生效）；旧块记 superseded 而非 expired。
+                            current["superseded"] = True
+                            current["superseded_at_tick"] = tick
+                        else:
+                            # 乱序/重复的旧请求：丢弃，保留更新（request_tick 更大）的 current。
+                            record["accepted"] = False
+                            record["expired"] = True
+                            chunks.append(record)
+                            rejected_expired += 1
+                            pending = None
+                            record = None
+                    if record is not None:
+                        current = record
+                        chunks.append(current)
                 else:
                     record["expired"] = True
                     record["accepted"] = False
                     chunks.append(record)
                     rejected_expired += 1
-                    current = None
+                    # 预取时 current 可能是仍有效的更早块；过期块只能清掉不比它新的 current。
+                    if not prefetch or (current is not None and pending["request_tick"] >= current.get("request_tick", 0)):
+                        current = None
                     if not pending["overdue"]:
                         pending["overdue"] = True
                         overdue_requests += 1
@@ -574,8 +634,14 @@ class ClosedLoopRunner:
             succ = bool(info.get("is_success", [False])[0])
             next_state = obs_next["observation.state"][0]
             tracking = float(np.mean(np.abs(action - next_state)))
+            if prev_action is not None:
+                action_jump = float(np.mean(np.abs(action - prev_action)))
+            else:
+                action_jump = None
+            prev_action = action
             age = round((tick - current["request_tick"]) * TICK_MS, 3) if (status == "applied" and current is not None) else None
             record = {
+                "action_jump_l1": round(action_jump, 6) if action_jump is not None else None,
                 "tick": tick,
                 "status": status,
                 "request_tick": current["request_tick"] if current is not None else None,
@@ -618,6 +684,9 @@ class ClosedLoopRunner:
             "requests_sent": requests_sent,
             "inference_overdue_requests": overdue_requests,
             "expired_chunks_rejected": rejected_expired,
+            "inference_errors": inference_errors,
+            "prefetch": prefetch,
+            "prefetched_chunks": sum(1 for c in chunks if c.get("ready_tick") is not None and c.get("request_tick", 0) > 0 and prefetch),
         })
         result["missed_requests"] = missed_requests
         return result
@@ -653,6 +722,7 @@ class ClosedLoopRunner:
         ]
         lateness = [r["tick_lateness_ms"] for r in records if "tick_lateness_ms" in r]
         tracking = [r["tracking_error_proxy"] for r in applied]
+        action_jumps = [r["action_jump_l1"] for r in records if r.get("action_jump_l1") is not None]
         # 队列空等只统计「没有可用动作块」的 tick；非有限输出单独计 invalid_action_ticks。
         queue_empty_ms = round(len(fail_closed) * TICK_MS, 3)
         longest_gap_ms = round(longest_run(no_valid_flags) * TICK_MS, 3)
@@ -698,6 +768,7 @@ class ClosedLoopRunner:
             "chunks_requested": len(chunks),
             "chunks_ready": sum(1 for c in chunks if c.get("ready_tick") is not None),
             "chunks_expired": sum(1 for c in chunks if c.get("expired")),
+            "chunks_superseded": sum(1 for c in chunks if c.get("superseded")),
             "chunks_applied_steps": [c.get("applied_steps", 0) for c in chunks],
             "steps_applied": len(applied),
             "fail_closed_ticks": len(fail_closed),
@@ -708,6 +779,10 @@ class ClosedLoopRunner:
             "valid_action_coverage": round(len(applied) / ticks, 6) if ticks else None,
             # 以下四项是彼此独立的事件计数，不再用「1 − 覆盖率」冒充截止违反率。
             "requests_sent": requests_sent,
+            "prefetch": bool(extra.get("prefetch", False)),
+            "prefetched_chunks": extra.get("prefetched_chunks", 0),
+            "inference_error_count": len(extra.get("inference_errors", [])),
+            "inference_errors": extra.get("inference_errors", []),
             "inference_overdue_requests": overdue,
             "inference_overdue_rate": round(overdue / requests_sent, 6) if requests_sent else None,
             "expired_chunks_rejected": rejected,
@@ -732,6 +807,8 @@ class ClosedLoopRunner:
             "tick_lateness_p95_ms": round_or_none(pct(lateness, 0.95)),
             "tick_lateness_max_ms": round_or_none(max(lateness)) if lateness else None,
             "tracking_error_proxy_mean": mean_or_none(tracking),
+            "action_jump_l1_mean": mean_or_none(action_jumps),
+            "action_jump_l1_max": round_or_none(max(action_jumps)) if action_jumps else None,
             "chunks": [
                 {
                     "request_tick": c.get("request_tick"),
@@ -801,6 +878,19 @@ def episodes_for(mode: str, seeds: list[int], episode_length_400: int = 400, epi
                         seed=seed, episode_length=length, extra_ms=0.0, latency_seq=seq,
                         group=group, phase=phase, note=f"simulated-time latency replay; {reqs} requests ({length * 0.02:.0f} s)",
                     ))
+    if mode == "prefetch_ab":
+        # 公平 A/B：同一 worker/后端/环境/seed，唯一变量是是否在块执行期间提前请求下一块。
+        # 两个策略都走 run_realtime；prefetch=None 是原有「当前块用完再请求」的基线。
+        for prefetch in (None, "async"):
+            for extra in (0.0, 40.0, 100.0):
+                for seed in seeds:
+                    label = "baseline" if prefetch is None else "async"
+                    out.append(EpisodeConfig(
+                        name=f"prefetch_ab_{label}_d{int(extra)}_seed{seed}", mode="realtime", strategy="timestamped",
+                        seed=seed, episode_length=episode_length_400, extra_ms=extra,
+                        group=f"{label}_d{int(extra)}", note="prefetch A/B: same worker, only request timing differs",
+                        prefetch=prefetch,
+                    ))
     if mode == "smoke":
         # one real-time episode only, to keep verify_all fast; name carries the actual seed
         seed = seeds[0]
@@ -835,11 +925,13 @@ def aggregate(episodes: list[dict], keys: tuple[str, ...]) -> list[dict]:
             "mean_valid_coverage": mean_or_none([e["valid_action_coverage"] for e in eps if e["valid_action_coverage"] is not None]),
             "mean_inference_overdue_requests": mean_or_none([e.get("inference_overdue_requests") for e in eps if e.get("inference_overdue_requests") is not None]),
             "mean_expired_chunks_rejected": mean_or_none([e.get("expired_chunks_rejected") for e in eps if e.get("expired_chunks_rejected") is not None]),
+            "mean_chunks_superseded": mean_or_none([e.get("chunks_superseded") for e in eps if e.get("chunks_superseded") is not None]),
             "mean_invalid_action_ticks": mean_or_none([e.get("invalid_action_ticks") for e in eps if e.get("invalid_action_ticks") is not None]),
             "mean_control_overdue_ticks": mean_or_none([e.get("control_overdue_ticks") for e in eps if e.get("control_overdue_ticks") is not None]),
             "mean_infer_ms": mean_or_none([e["infer_ms_mean"] for e in eps if e["infer_ms_mean"] is not None]),
             "mean_tick_lateness_p95_ms": mean_or_none([e["tick_lateness_p95_ms"] for e in eps if e.get("tick_lateness_p95_ms") is not None]),
             "mean_tracking_error_proxy": mean_or_none([e["tracking_error_proxy_mean"] for e in eps if e["tracking_error_proxy_mean"] is not None]),
+            "mean_action_jump_l1": mean_or_none([e.get("action_jump_l1_mean") for e in eps if e.get("action_jump_l1_mean") is not None]),
             "mean_chunks_requested": mean_or_none([e["chunks_requested"] for e in eps]),
             "n_full_8": sum(1 for e in eps if e["chunks_requested"] >= 8),
         })
@@ -885,6 +977,61 @@ def paired_2x3(episodes: list[dict]) -> list[dict]:
             "per_seed": pairs,
         })
     return rows
+
+
+def paired_prefetch_ab(episodes: list[dict]) -> list[dict]:
+    """Paired async - baseline differences at the same seed and extra delay."""
+    by: dict[tuple, dict] = {}
+    for e in episodes:
+        by[(bool(e.get("prefetch")), float(e["extra_ms"]), e["seed"])] = e
+    rows: list[dict] = []
+    for d in sorted({k[1] for k in by}):
+        seeds = sorted({k[2] for k in by if k[1] == d and k[0]})
+        diffs = []
+        for s in seeds:
+            b = by.get((False, d, s)); a = by.get((True, d, s))
+            if b is None or a is None:
+                continue
+            diffs.append({k: (a.get(k) - b.get(k) if a.get(k) is not None and b.get(k) is not None else None)
+                          for k in ("valid_action_coverage", "queue_empty_ms", "longest_gap_ms",
+                                    "obs_age_p95_ms", "sum_reward", "action_jump_l1_mean",
+                                    "tracking_error_proxy_mean", "inference_overdue_requests")})
+        if not diffs:
+            continue
+        r = {"extra_ms": d, "n": len(diffs)}
+        for k in diffs[0]:
+            vals = [x[k] for x in diffs if x[k] is not None]
+            r[f"mean_diff_{k}"] = round(statistics.fmean(vals), 4) if vals else None
+        rows.append(r)
+    return rows
+
+
+def render_prefetch_ab_md(result: dict) -> str:
+    rows = result.get("aggregates", {}).get("prefetch_ab", [])
+    paired = result.get("paired_prefetch_ab", [])
+    config = result.get("config", {})
+    lines = ["# 异步预取 A/B（ACT + gym-aloha，本地 CPU）", ""]
+    lines.append(f"> policy_backend={config.get('policy_backend', 'unknown')}，threads={config.get('torch_threads', 'unknown')}，"
+                 f"seeds={config.get('seeds', [])}，episode_length={config.get('episode_length', 'unknown')}。")
+    lines.append("> 同一 worker、后端、环境与 seed；唯一变量：baseline 在当前块用完后再请求下一块，async 在当前块仍有效时提前请求。")
+    lines.append("> 仍是仿真，不是 Orin/TRT/真机；数字仅对本次本机运行有效。")
+    lines.append("")
+    if rows:
+        keys = ["prefetch", "extra_ms", "n", "mean_valid_coverage", "mean_queue_empty_ms", "mean_longest_gap_ms",
+                "mean_obs_age_p95_ms", "mean_inference_overdue_requests", "mean_action_jump_l1"]
+        lines.append("| " + " | ".join(keys) + " |")
+        lines.append("|" + "---|" * len(keys))
+        for r in rows:
+            lines.append("| " + " | ".join(str(r.get(k)) for k in keys) + " |")
+    if paired:
+        lines += ["", "配对差（async − baseline，同 seed、同 extra_ms）：", ""]
+        keys = ["extra_ms", "n", "mean_diff_valid_action_coverage", "mean_diff_queue_empty_ms",
+                "mean_diff_obs_age_p95_ms", "mean_diff_action_jump_l1_mean"]
+        lines.append("| " + " | ".join(keys) + " |")
+        lines.append("|" + "---|" * len(keys))
+        for r in paired:
+            lines.append("| " + " | ".join(str(r.get(k)) for k in keys) + " |")
+    return "\n".join(lines) + "\n"
 
 
 def render_2x3_md(result: dict) -> str:
@@ -1135,16 +1282,20 @@ def smoke_failures(ref_eps: list[dict], rt_eps: list[dict], episode_length: int)
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=["reference", "2x3", "jitter", "jitter4", "all", "smoke"], default="all")
+    ap.add_argument("--mode", choices=["reference", "2x3", "jitter", "jitter4", "prefetch_ab", "all", "smoke"], default="all",
+                    help="prefetch_ab: fair A/B of request timing (baseline waits for chunk end; async requests next chunk while current is still live)")
     ap.add_argument("--seeds", default="1000,1001,1002", help="comma-separated seeds (default 1000,1001,1002)")
     ap.add_argument("--episode-length", type=int, default=400, help="native episode length for reference/2x3 (default 400)")
     ap.add_argument("--jitter-length", type=int, default=800, help="episode length for the 8-request jitter run (default 800)")
     ap.add_argument("--threads", type=int, default=8, help="torch CPU threads (default 8)")
-    ap.add_argument("--policy-backend", choices=["python", "ort"], default="python",
+    ap.add_argument("--policy-backend", choices=["python", "ort", "trt"], default="python",
                     help="inference backend: python = LeRobot PyTorch policy (reference); "
-                         "ort = det-embodied-rt C++ ACT runtime via det_rt_act_bridge")
+                         "ort = C++ ACT runtime (ONNX Runtime); trt = C++ ACT runtime (TensorRT, needs --engine)")
     ap.add_argument("--onnx", default=None, help="ORT backend: ONNX model path (default: <ACT_BASELINE_DIR>/export/act_aloha_fp32.onnx)")
-    ap.add_argument("--act-bridge", default=None, help="ORT backend: det_rt_act_bridge binary path (default: build-act-ort/det_rt_act_bridge)")
+    ap.add_argument("--engine", default=None, help="TRT backend: TensorRT engine path (generated on the target GPU with trtexec)")
+    ap.add_argument("--trt-device", type=int, default=0, help="TRT backend: CUDA device id (default: 0)")
+    ap.add_argument("--act-bridge", default=None, help="C++ bridge path (default: build-act-ort/det_rt_act_bridge for ort, build-act-trt/det_rt_act_bridge for trt)")
+    ap.add_argument("--response-timeout", type=float, default=30.0, help="C++ bridge realtime response deadline in seconds (default: 30)")
     ap.add_argument("--out", default=str(HERE / "evidence"), help="output directory")
     ap.add_argument("--no-per-step", action="store_true", help="skip per-step JSONL files")
     ap.add_argument("--json", dest="json_path", default=None, help="write combined JSON to this path")
@@ -1185,11 +1336,16 @@ def main() -> int:
             print(f"WARN: could not pin main to {main_cpus}: {e}")
     runner = ClosedLoopRunner(threads=args.threads, per_step_dir=None if args.no_per_step else per_step_dir,
                               worker_cpus=worker_cpus, policy_backend=args.policy_backend,
-                              onnx_path=args.onnx, bridge_path=args.act_bridge)
+                              onnx_path=args.onnx, bridge_path=args.act_bridge,
+                              engine_path=args.engine, trt_device=args.trt_device,
+                              response_timeout_s=args.response_timeout)
     if worker_cpus:
         print(f"worker pinned to CPUs {worker_cpus}")
     print(f"loaded ACT policy ({args.policy_backend}) in {runner.load_s:.2f}s; threads={args.threads}; mode={args.mode}; seeds={seeds}")
-    print("NOTE: ACT + MuJoCo + CPU inference; not a VLA result; not Orin/TRT/real robot.")
+    if args.policy_backend == "trt":
+        print("NOTE: ACT + MuJoCo + TensorRT inference; not a VLA result; not Orin/real robot.")
+    else:
+        print("NOTE: ACT + MuJoCo + CPU inference; not a VLA result; not Orin/TRT/real robot.")
 
     episodes: list[dict] = []
     configs = episodes_for(args.mode, seeds, args.episode_length, args.jitter_length, jitter_requests=(4 if args.mode == "jitter4" else 8))
@@ -1205,7 +1361,8 @@ def main() -> int:
         episodes.append(ep)
         print(f"[{i}/{len(configs)}] {cfg.name}: success={ep['success']} sum={ep['sum_reward']} steps={ep['steps']} "
               f"queue_empty={ep['queue_empty_ms']}ms longest_gap={ep['longest_gap_ms']}ms age_p95={ep['obs_age_p95_ms']}ms "
-              f"coverage={ep['valid_action_coverage']} infer_mean={ep['infer_ms_mean']}ms wall={time.perf_counter()-t0:.2f}s")
+              f"coverage={ep['valid_action_coverage']} infer_mean={ep['infer_ms_mean']}ms "
+              f"prefetch={ep.get('prefetch')} wall={time.perf_counter()-t0:.2f}s")
 
     result = {
         "schema": "oss-closed-loop/v2",
@@ -1214,8 +1371,15 @@ def main() -> int:
             "task": TASK,
             "model": "lerobot/act_aloha_sim_transfer_cube_human@27aff44aa5fdde6442ecfbb38cfa41d6a8edbd4f",
             "policy_backend": args.policy_backend,
-            "policy_artifact": (Path(args.onnx).name if args.onnx else "act_aloha_fp32.onnx")
-            if args.policy_backend == "ort" else "lerobot/act_aloha_sim_transfer_cube_human@27aff44aa5fdde6442ecfbb38cfa41d6a8edbd4f",
+            "policy_artifact": (
+                (Path(args.onnx).name if args.onnx else "act_aloha_fp32.onnx")
+                if args.policy_backend == "ort"
+                else (Path(args.engine).name if args.engine else "unspecified.engine")
+                if args.policy_backend == "trt"
+                else "lerobot/act_aloha_sim_transfer_cube_human@27aff44aa5fdde6442ecfbb38cfa41d6a8edbd4f"
+            ),
+            "trt_device": args.trt_device if args.policy_backend == "trt" else None,
+            "response_timeout_s": args.response_timeout if args.policy_backend in ("ort", "trt") else None,
             "torch_threads": args.threads,
             "seeds": seeds,
             "episode_length": args.episode_length,
@@ -1225,14 +1389,19 @@ def main() -> int:
             "native_source": NATIVE_SOURCE,
             "tick_ms": TICK_MS,
             "chunk_steps": CHUNK_STEPS,
+            "prefetch_ab": args.mode == "prefetch_ab",
             "load_s": round(runner.load_s, 3),
         },
         "episodes": episodes,
         "aggregates": {},
     }
-    rt = [e for e in episodes if e["mode"] == "realtime" and e["group"] != "smoke"]
+    rt = [e for e in episodes if e["mode"] == "realtime" and e["group"] != "smoke" and not e["name"].startswith("prefetch_ab_")]
     if rt:
         result["aggregates"]["2x3"] = aggregate(rt, ("strategy", "extra_ms"))
+    pa = [e for e in episodes if e.get("prefetch") is not None or e["name"].startswith("prefetch_ab_")]
+    if pa:
+        result["aggregates"]["prefetch_ab"] = aggregate(pa, ("prefetch", "extra_ms"))
+        result["paired_prefetch_ab"] = paired_prefetch_ab(pa)
         result["paired_2x3"] = paired_2x3(rt)
     jt = [e for e in episodes if e["mode"] == "simulated" and e["group"] in ("A", "B", "C")]
     if jt:
@@ -1257,6 +1426,8 @@ def main() -> int:
 
     if result["aggregates"].get("2x3"):
         (out_dir / "closed_loop_2x3.md").write_text(render_2x3_md(result), encoding="utf-8")
+    if result["aggregates"].get("prefetch_ab"):
+        (out_dir / "closed_loop_prefetch_ab.md").write_text(render_prefetch_ab_md(result), encoding="utf-8")
     if result["aggregates"].get("jitter"):
         jmd = out_dir / ("jitter_order_400.md" if args.mode == "jitter4" else "jitter_order.md")
         jmd.write_text(render_jitter_md(result), encoding="utf-8")

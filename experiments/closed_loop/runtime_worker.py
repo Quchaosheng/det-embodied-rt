@@ -55,13 +55,28 @@ def encode_request(obs: dict, frame_id: int, capture_ns: int) -> bytes:
 
 def _write_all(fd: int, data: bytes, deadline: float | None = None) -> None:
     view = memoryview(data)
-    while view:
-        if deadline is not None:
+    if deadline is None:
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        return
+    # A blocking pipe write can sleep long after select() reported "writable"
+    # when the payload is larger than the pipe buffer (RGB frame ~900 KiB).
+    # Switch the fd to non-blocking for the duration of this deadline-bounded
+    # write so a stuck bridge can never hold the caller past its deadline.
+    os.set_blocking(fd, False)
+    try:
+        while view:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
                 raise subprocess.TimeoutExpired("det_rt_act_bridge", 0)
-        n = os.write(fd, view)
-        view = view[n:]
+            try:
+                n = os.write(fd, view)
+            except BlockingIOError:
+                continue
+            view = view[n:]
+    finally:
+        os.set_blocking(fd, True)
 
 
 class RuntimeWorker:
@@ -127,17 +142,35 @@ class RuntimeWorker:
         return bytes(buf)
 
     # ---- PolicyWorker-compatible API ----------------------------------
-    def send(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None) -> None:
+    def send(self, obs_copy: dict, task: list[str], *, capture_ns: int | None = None,
+             deadline: float | None = None) -> None:
         # capture_ns is the observation's acquisition timestamp from the caller.
         # Do not invent it from send time: that hides observation age.
-        _write_all(self._in_fd, self._encode_next(obs_copy, task, capture_ns=capture_ns))
+        payload = self._encode_next(obs_copy, task, capture_ns=capture_ns)
+        try:
+            _write_all(self._in_fd, payload, deadline)
+        except subprocess.TimeoutExpired:
+            self._fail("ACT runtime bridge send timeout (bridge terminated)")
+        except OSError as exc:
+            self._fail(f"ACT runtime bridge send failed: {exc}")
 
     def poll(self, timeout: float = 0.0) -> bool:
         return bool(select.select([self._out_fd], [], [], timeout)[0])
 
-    def recv(self):
+    def recv(self, *, deadline: float | None = None, timeout: float = 30.0):
+        """Read one response. With `deadline` (monotonic) the whole response —
+        header + body — must arrive before it, otherwise the bridge is killed
+        and RuntimeError is raised. Without it the legacy 180s bound applies."""
         self._check_alive()
-        return self._recv_with_timeout(180.0, None)
+        if deadline is None:
+            return self._recv_with_timeout(180.0, None)
+        try:
+            msg = self._recv_with_timeout(max(deadline - time.monotonic(), 0.0), deadline)
+        except TimeoutError:
+            self._fail("ACT runtime bridge response timeout (bridge terminated)")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._fail(f"ACT runtime bridge failed: {exc}")
+        return msg
 
     def _recv_with_timeout(self, timeout: float, deadline: float | None):
         def step_limit(fallback: float) -> float:

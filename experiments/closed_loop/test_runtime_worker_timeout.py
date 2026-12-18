@@ -38,12 +38,26 @@ FAKE_BRIDGE = textwrap.dedent(
     RESP_MAGIC = b"ACTR"
     mode = sys.argv[1]
     sys.stdout.write("READY 1.25\\n"); sys.stdout.flush()
+    if mode == "silent_no_read":
+        # 从不读 stdin：900 KiB 请求填满管道，阻塞写会永远卡住；带期限的 send 必须按时返回。
+        time.sleep(60)
     # 读一帧完整请求（88 字节头 + RGB 480*640*3 + 无边 bytes）；fread 足够。
     data = sys.stdin.buffer
     head = data.read(REQ_HEADER.size)
     magic, ver, flags, frame_id, capture_ns = struct.unpack("<4sII4xQQ", head[:32])
     data.read(480 * 640 * 3)
     if mode == "hang":
+        time.sleep(60)
+    elif mode == "header_then_body_stall":
+        sys.stdout.buffer.write(RESP_HEADER.pack(RESP_MAGIC, 0, 0, frame_id, 100, 14, 2.0))
+        sys.stdout.buffer.write(bytes(64))
+        sys.stdout.buffer.flush()
+        time.sleep(60)
+    elif mode == "slow_ok":
+        time.sleep(0.3)
+        sys.stdout.buffer.write(RESP_HEADER.pack(RESP_MAGIC, 0, 0, frame_id, 100, 14, 3.5))
+        sys.stdout.buffer.write(struct.pack("<" + "f" * (100 * 14), *([0.5] * (100 * 14))))
+        sys.stdout.buffer.flush()
         time.sleep(60)
     elif mode == "headers_only":
         sys.stdout.buffer.write(RESP_HEADER.pack(RESP_MAGIC, 0, 0, frame_id, 100, 14, 2.0))
@@ -138,6 +152,52 @@ def main() -> int:
             worker.close()
         checks += 1
         print("[PASS] ok path returns actions and infer_ms")
+
+        # 6) 实时路径 send：bridge 从不读 stdin，900 KiB 请求超过管道容量，阻塞写会卡死；带期限必须按时失败并回收进程。
+        worker = RuntimeWorker([sys.executable, bridge, "silent_no_read"])
+        t0 = time.monotonic()
+        try:
+            worker.send(OBS, [], deadline=time.monotonic() + 0.6)
+        except RuntimeError as exc:
+            assert "timeout" in str(exc).lower(), exc
+        else:
+            raise AssertionError("send must time out when the bridge never drains stdin")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.8, elapsed
+        assert not alive(worker.proc), "bridge process must be reaped after send timeout"
+        checks += 1
+        print(f"[PASS] realtime send deadline {elapsed:.2f}s and bridge reaped")
+
+        # 7) 实时路径 recv：头到了、体卡住；带期限必须按时失败并回收进程。
+        worker = RuntimeWorker([sys.executable, bridge, "header_then_body_stall"])
+        deadline = time.monotonic() + 0.6
+        worker.send(OBS, [], deadline=deadline)
+        assert worker.poll(0.6)
+        t0 = time.monotonic()
+        try:
+            worker.recv(deadline=deadline)
+        except RuntimeError as exc:
+            assert "timeout" in str(exc).lower(), exc
+        else:
+            raise AssertionError("recv must time out when the response body stalls")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.8, elapsed
+        assert not alive(worker.proc), "bridge process must be reaped after recv timeout"
+        checks += 1
+        print(f"[PASS] realtime recv deadline {elapsed:.2f}s and bridge reaped")
+
+        # 8) 未到期限的慢响应必须成功返回（不能把慢但合法的推理判成失败）。
+        worker = RuntimeWorker([sys.executable, bridge, "slow_ok"])
+        try:
+            deadline = time.monotonic() + 2.0
+            worker.send(OBS, [], deadline=deadline)
+            assert worker.poll(2.0)
+            msg = worker.recv(deadline=deadline)
+            assert msg[0] == "ok" and msg[1].shape == (100, 14) and abs(msg[2] - 3.5) < 1e-9
+        finally:
+            worker.close()
+        checks += 1
+        print("[PASS] realtime send/recv within deadline returns actions")
     print(f"runtime worker timeout: {checks} checks PASS")
     return 0
 
