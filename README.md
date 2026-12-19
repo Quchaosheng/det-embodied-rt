@@ -1,21 +1,91 @@
-# det-embodied-rt
+# det-embodied-rt — 跨环境智能体执行运行时（CUA + RUA）
 
-具身端侧推理运行时：把「低频大模型推理」和「高频硬实时控制」放进同一颗 SoC 里，并且让每一层都**可判定**——显存规划可复现、持续供给的有效动作路径零堆分配、按实际应用时刻选步、跨块切换有界、到期/超时必然 fail-closed。
+**C++20 跨环境智能体执行运行时（Computer Use and Robot Use）**，服务 Computer Use Agent（CUA，浏览器/桌面操作）与 Robot-Use Agent（RUA，机器人技能）共用的执行管理：上层规划与工具选择可以不确定，交给执行层的生命周期必须可判定——有界调度、明确期限、重复请求不重复执行、取消/过期必须等后端确认、失败与终态结果可追踪。
 
-不是模型转换脚本，也不是 demo 集合：仓库只解决端侧系统层的四个物理瓶颈——显存碎片、拷贝、异步节拍失配、尾延迟不可观测。
+> 仓库名保留 `det-embodied-rt`。这里统一的是**执行管理协议**（`SkillRequest → SkillResult`），不是底层动作控制：CUA 的点击/键入/页面操作由 CUA 后端实现，RUA 的机器人技能由 RUA 后端实现，两种动作空间不混在一起；**工具授权与参数合法性由 Workbench/策略层负责**，运行时不做授权。旧 ACT/ORT 推理与 RTC 时间契约完整保留，作为可选技能后端与验证路径。
 
-## 定位：只做确定性，不做模型广度
+**当前边界**：目前只有 C++20 头文件状态机 + 确定性 fake backend 单测（含 CUA/RUA 跨环境场景）；**尚未与 Workbench 真实联调，未接真实模型、真实异步后端、真实浏览器/桌面或真实机器人/硬件，也没有真机证据**。旧 ACT 路径的实测记录只适用于旧路径，详见下文与 [ACT-BACKEND](docs/ACT-BACKEND.md)。完整协议说明见 **[docs/SKILL-PROTOCOL.md](docs/SKILL-PROTOCOL.md)**。
 
+## 跨环境技能执行运行时：CUA/RUA 共用的最小确定性协议（新增）
+
+`include/det_rt/skill_runtime.hpp`（header-only，仅用 C++20 标准库）把「上层提议的技能」和「后端实际执行」隔开，让规划的不确定性不直接进入实时控制：
+
+| 边界 | 内容 |
+|---|---|
+| 运行时负责 | 有界 FIFO 排队、单在途派发、期限判定、跨领域共享的 `request_id` 去重、取消/过期请求送达与重试、后端终态确认、失败隔离、记录/终态结果/事件查询 |
+| 统一协议 | `SkillRequest{request_id, skill_id, deadline_ns, domain}` → `SkillResult{request_id, domain, skill_id, state, result_code, finished_ns, cancel_cause}`。`SkillDomain` = `Unspecified`（默认，兼容既有三字段调用）/ `ComputerUse` / `RobotUse`；`domain` 随请求透传到记录、事件与结果。`result(request_id)` 仅对保留的终态记录返回 `std::optional<SkillResult>` |
+| 运行时不做 | 技能规划/选择、**工具授权与参数校验（Workbench/策略层负责）**、重试策略、持久化、线程/锁、真实时钟、技能参数解释、底层动作控制（CUA 动作/机器人关节控制）；不接模型或浏览器，不碰 `RtcController` / `SyntheticEngine` / ACT 引擎 |
+| 后端接口 `SkillBackend` | `start(request)`：`true` = 已受理并将异步汇报终态，`false` = 同步拒绝（记 `Failed`，`result_code = kSkillStartRejectedCode`）；`request_cancel(id)`：`true` 只表示取消请求已送达，**不表示已停止**，`false` 时由 `tick()` / `cancel()` 重试。CUA 后端与 RUA 后端都实现此接口 |
+| 容量模板参数 | `SkillRuntime<QueueCapacity=8, HistoryCapacity=16, EventCapacity=64>`：排队 ≤ Q；活跃记录（排队 + 在途）永不淘汰；终态记录最多保留最近 H 条；事件日志最多保留最近 E 条（`events_dropped()` 计数）；去重窗口 = 全部活跃记录 + 最近 H 条终态记录 |
+
+### 状态机（终态只由后端报告或从未入队的到期/取消决定）
+
+```
+  (无记录) ── submit(now < deadline) ──► Queued
+  Queued ── tick(): backend.start() == true ──► Running
+  Queued ── tick(now >= deadline) / cancel(now >= deadline) ──► Expired（后端从未收到，cause = Deadline）
+  Queued ── cancel(now < deadline) ──► Canceled（后端从未收到，cause = User）
+  Queued ── tick(): backend.start() == false ──► Failed（result_code = kSkillStartRejectedCode）
+  Running ── tick(now >= deadline) / cancel() ──► CancelRequested（非终态；cause = Deadline / User）
+  Running ── report(Canceled)（后端自行停止，cause = None）──► Canceled
+  CancelRequested ── report(Canceled) ──► Expired（cause = Deadline）或 Canceled（cause = User）
+  Running / CancelRequested ── report(Completed) ──► Completed（即使已请求取消/越过期限，也照实记录）
+  Running / CancelRequested ── report(Failed) ──► Failed（记录后端 code）
+```
+
+规则逐条（均由 `tests/test_skill_runtime.cpp` 断言）：
+
+- **提交**：`submit(request, now)` 只入队，不启动、不触碰后端；拒绝返回值 `Duplicate` / `Expired` / `QueueFull` 显式可查，优先级 `Duplicate > Expired > QueueFull`。被拒绝且从未入队的提交不建记录、不进去重表，只追加事件（`RejectedDuplicate` / `RejectedExpired` / `RejectedQueueFull`）。去重键 `request_id`、队列容量与在途槽位在 CUA/RUA 间**共享**：同一 id 即使换领域提交也返回 `Duplicate` 且不覆盖原记录；不设领域优先级或配额。
+- **超时边界**：`now_ns >= deadline_ns` 即过期（等于也过期，`deadline` 前 1ns 仍有效）。提交时已过期 → `Expired` 拒绝；排队中到期 → `tick()` 扫描整个队列，记 `Expired(cause=Deadline)` 并移出，**绝不交给后端**；运行中到期 → 进入 `CancelRequested(cause=Deadline)` 并调用 `backend.request_cancel()`。排队中用户取消记 `Canceled(cause=User)`。
+- **后端的真实报告优先**：已请求取消后到达的 `Completed` / `Failed` 仍按后端报告记 `Completed` / `Failed`（不改写成 `Canceled` / `Expired`；记录保留 `cancel_cause` 与 `finished_ns`，上层可据 `finished_ns >= deadline_ns` 识别迟到完成）。`Completed` / `Failed` / `Canceled` 只接受当前在途 `request_id` 的报告；排队项、非在途、未知 id、终态后的迟到/重复、非法 kind 一律忽略并记 `ReportIgnored`。
+- **不自动重试/不自动重放**：`start()` 同步被拒记 `Failed` 并在同一拍尝试下一个；异步 `Failed` 后下一次 `tick()` 继续后面的技能；没有任何自动重试。后端完成确认丢失时，运行时保持 `CancelRequested`（fail-closed），不重发、不把下一个技能当已取消、不自动派发下一个；只有后端确认停止才释放调度器。
+- **有界与可查询**：`find(request_id)` 返回保留的 `SkillRecord`（状态、`cancel_cause`、`cancel_delivered`、`submitted_ns` / `started_ns` / `finished_ns`、`result_code`）；`result(request_id)` 只对保留的终态记录返回 `SkillResult`（`Queued` / `Running` / `CancelRequested` / 未知 / 已淘汰返回 `std::nullopt`）；`in_flight()`、`queued()`；`event(i)`（按发生顺序保留最近 `EventCapacity` 条，全局单调 `seq`，含 `domain`）、`event_count()`、`events_dropped()`。终态历史超过 `HistoryCapacity` 时淘汰最旧终态并记 `RecordEvicted`。
+- **已知上限**：去重不跨进程、不持久化；终态记录被淘汰后同一 `request_id` 会被当成新请求（有界内存的直接代价，需要更长窗口时调大 `HistoryCapacity` 或由上层持久化去重）；`now_ns` 单调非递减由调用方保证；运行时单线程、不加锁；后端不报告终态就会一直占着在途槽位。
+
+最小用法（完整语义见 [docs/SKILL-PROTOCOL.md](docs/SKILL-PROTOCOL.md) 与头文件注释）：
+
+```cpp
+#include "det_rt/skill_runtime.hpp"
+
+class MyBackend final : public det_rt::SkillBackend { /* start / request_cancel */ };
+
+MyBackend backend;
+det_rt::SkillRuntime<> rt(backend);                                   // 8 排队 / 16 终态历史 / 64 事件
+rt.submit({/*request_id=*/1, /*skill_id=*/7, /*deadline_ns=*/now + 50'000'000,
+           det_rt::SkillDomain::ComputerUse}, now);                   // RUA 换成 RobotUse
+rt.tick(now);                                                         // 派发到对应后端（Queued -> Running）
+rt.report({1, det_rt::SkillReportKind::Completed, 0}, now + 1'000'000);
+if (const std::optional<det_rt::SkillResult> result = rt.result(1)) {
+    // result->domain == ComputerUse，result->state == Completed，result->result_code == 0
+}
+```
+
+验证（零第三方依赖、确定性 fake backend、无线程/模型/硬件/墙钟）：
+
+```bash
+./build.sh                                        # 同时构建并运行 test_core / test_act_adapter / test_skill_runtime
+./build/test_skill_runtime                        # 17 组 / 798 条 CHECK
+# 或 CMake 可用时：cmake -S . -B build && cmake --build build && ctest --test-dir build -V
+```
+
+覆盖场景：有界 FIFO 队列与三种拒绝优先级、提交/排队/运行三处 `deadline` 边界、运行中过期/用户取消的送达重试与确认、确认前不终态且不派发下一个、完成/失败报告与取消竞态、`start` 同步拒绝与异步失败后调度器继续、重复 `request_id` 在排队/运行/等待确认/终态均不重跑（`id=0` 合法）、终态历史淘汰与去重窗口、事件日志有界有序、排队/未知/不匹配/非法/迟到报告被忽略、确认丢失时不自动重放；以及默认 `domain=Unspecified` 的兼容性、`result()` 仅终态可查、CUA/RUA 共用队列/去重/期限/取消/事件、CUA 取消/失败后 RUA 继续派发（及反向对称）、`domain` 与 `SkillResult` 逐字段审计。
+
+**尚未验证（不要在联调前当成已有能力）**：与 Workbench（CUA/RUA 工具调用与观测闭环）的真实联调、真实 LLM/技能规划器输出、CUA 真实浏览器/桌面后端（截图/DOM/坐标动作均未实现）、RUA 真实机器人/硬件执行与反馈、真实异步执行后端（线程/进程/远程调用）、真实时钟与抖动下的期限表现、跨进程去重与持久化、ACT/ORT 后端经 `SkillBackend` 适配、工具授权（属 Workbench/策略层职责，运行时不实现）。当前证据仅为上列确定性单测。
+
+## 旧 ACT/ORT 路径：可选的技能后端与验证路径（保留，语义未改）
+
+- 旧主线（ACT 推理 + RTC 时间契约 + 合成回归）完整保留，作为跨环境技能执行器（CUA/RUA）的**可选推理后端与验证资产**；本次未修改 `RtcController`、`SyntheticEngine`、ACT 适配器/引擎的语义，也未把 ACT 接入 `SkillRuntime`。
 - 不接多模型、不做训练、不做 Web UI、不做模型转换脚本。
-- 只接 1 个模型：公开 ACT 基线（50Hz、100×14 动作块）。**已接入两条路径**：合成/兼容 `SyntheticEngine`（50×14，回归与压测用）
+- 旧路径只接 1 个模型：公开 ACT 基线（50Hz、100×14 动作块）。**已接入两条路径**：合成/兼容 `SyntheticEngine`（50×14，回归与压测用）
   与 **ACT 路径**（raw RGB 480×640 + state 14 → `ActAdapter` 归一化 → `IActEngine`：**ORT C++ CPU 已实测** / **TensorRT 仅板端** → 反归一化 → 100×14）。
   稳定后再考虑 SmolVLA；换模型只换 `IActEngine`/`IEngine` 的一个实现。
-- 换来一组可判定的性质：静态显存可复现、持续供给有效路径 10 万拍 0 堆分配、动作块按实际时刻选步、跨块跳变有上界、到期/超时必然 fail-closed。
+- 旧路径的可判定性质：静态显存可复现、持续供给有效路径 10 万拍 0 堆分配、动作块按实际时刻选步、跨块跳变有上界、到期/超时必然 fail-closed。（以下旧 ACT/ORT 与 RTC 的实测数字均属于这条可选路径，不代表 CUA/RUA 技能执行运行时。）
 
 ## 分层（每层都能单独验证）
 
 | 层 | 职责 | 代码 | 怎么验证 |
 |---|---|---|---|
+| 技能执行层（CUA/RUA 共用，新增） | 有界 FIFO 队列、期限/过期、去重、取消确认、后端终态、`SkillResult` 查询、有界事件与记录 | `skill_runtime.hpp` + `SkillBackend` | `./build/test_skill_runtime`（17 组 / 798 CHECK） |
 | 接入层 | 一帧观测：合成 `ObsFrame{frame_id, capture_ns, camera_means[3]}`；ACT `ActObs{raw RGB 480×640 HWC uint8 + raw state[14] + capture_ns}`（真机换 `V4L2`/`dma-buf` 句柄） | `engine.hpp`、`act_adapter.hpp` | 合成路径已跑；**真实 V4L2/dma-buf 未实现**，需板端 |
 | 引擎层 | 观测 → 动作块：合成 50×14 / ACT 100×14（归一化→后端→反归一化）；不碰控制环 | `IEngine`/`SyntheticEngine`、`IActEngine`（`OrtActEngine` / `TrtActEngine`） | `./build/det_rt_demo`；ACT：`./build_act.sh` + `det_rt_act_runner --parity/--benchmark/--timeline/--live` |
 | 衔接层 | 时间契约（策略步长 vs 伺服周期、按实际时刻选步、有效期/迟到/乱序/NaN 计数）+ 8 拍余弦过渡 + fail-closed；三缓冲 latest-wins | `rtc_controller.hpp` + `triple_buffer.hpp` + `act_chunk_to_rtc()` | `det_rt_timeline_demo` + 7 组时间契约测试；ACT：`--timeline` |
@@ -32,17 +102,20 @@
 > 其他相关图：`docs/diagrams/01-system-overview.svg`（系统总览）、`docs/diagrams/05-act-pipeline.svg`（ACT 流水线）、`docs/diagrams/06-board-runflow.svg`（板端流程）。
 > 重绘：`cd oss/docs/diagrams && ./build.sh`。
 
-## ACT 后端与板端入口（本机 ORT CPU 已测；TensorRT 仅板端）
+## 旧路径 · ACT 后端与板端入口（可选；本机 ORT CPU 已测，TensorRT 仅板端）
 
-- **ACT 后端**：`include/det_rt/act_{aloha_stats,adapter,engine}.hpp`、`src/act_{ort,trt}_engine.cpp`、`src/det_rt_act_runner.cpp`、`build_act.sh`。
+- **ACT 后端**：`include/det_rt/act_{aloha_stats,adapter,engine}.hpp`、`src/act_{ort,trt}_engine.cpp`、`src/det_rt_act_runner.cpp`、`src/act_runtime_bridge.cpp`、`build_act.sh`。
   数据流：raw RGB 480×640 HWC uint8 + state 14 → 归一化（ImageNet mean/std + eps 1e-8）→ ORT/TensorRT → `actions[1,100,14]` 归一化 →
   反归一化（x·std+mean，无 eps、不 clip）→ `ActActionChunk`（100×14、20ms/步、2s、hold=0）→ `RtcController<14,100,8>` 1kHz → Safety/Jerk。
   契约、CLI、JSON schema 与实测数字见 **[docs/ACT-BACKEND.md](docs/ACT-BACKEND.md)**。
 - **一键构建与运行**（本机 ORT）：
 
   ```bash
-  ./build_act.sh                 # ORT C++（首次自动获取到 third_party/，不入库）→ build-act-ort/ + ctest + parity
-  BIN=./build-act-ort/det_rt_act_runner; MODEL=../act-baseline/export/act_aloha_fp32.onnx; FIX=tests/fixtures/act
+  ./build_act.sh                 # ORT C++（Linux x64/aarch64、macOS arm64/x86_64；首次自动获取到 third_party/，不入库）
+                                 # → build-act-ort/{det_rt_act_runner,det_rt_act_bridge} + ctest + parity
+  BIN=./build-act-ort/det_rt_act_runner; FIX=tests/fixtures/act
+  # ONNX 模型不在仓库：ACT_BASELINE_DIR 或 ../act-baseline、../支撑资料/act-baseline 任一布局自动查找
+  MODEL=../act-baseline/export/act_aloha_fp32.onnx
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --parity
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --benchmark --iterations 20 --warmup 3
   $BIN --backend ort --model "$MODEL" --fixtures "$FIX" --timeline --latency-ms 80 --chunks 4
@@ -54,8 +127,15 @@
 - **板端全流程**：交付包内 [`../board/BOARD-RUNBOOK.md`](../board/BOARD-RUNBOOK.md) 与 `../board/run_board.sh`（00→06）。
   > 该相对链接**仅在本地交付包 `oss/` 内有效**；本仓库单独推 GitHub 时没有 `board/`，板端步骤看 `docs/ACT-BACKEND.md` §7 或交付包。
 - 产物与边界：ONNX `../act-baseline/export/act_aloha_fp32.onnx`（131.38 MiB，不入库）、fixtures `tests/fixtures/act/`（8 文件，1.88 MB，入库）；`*.onnx`/`*.engine`/`third_party/`/`build-act*/` 已忽略。
+- **常驻推理桥 `det_rt_act_bridge`**：把同一 `ActEngineBase`（ORT/TensorRT）通过 stdin/stdout 二进制协议暴露给外部循环，
+  `experiments/closed_loop/` 的 `--policy-backend ort` 用它让仿真消费 C++ Runtime 输出（实测 fixture parity
+  `max_abs = 9.69e-7`；协议见 [experiments/closed_loop/README.md](experiments/closed_loop/README.md)）。
+  桥默认在 `READY` 前做 1 次零输入完整 `infer()` 预热（`--warmup 0` 可关闭，用于冷启动实验）；
+  本机实测首个真实请求 `infer_ms` 从约 89 ms 降到 48–56 ms，稳态约 45 ms（成本移到启动阶段，不减少稳态计算）。
+  ORT 输入/输出复用的 A/B 实验为**负结果**（无可测收益，改动未保留），记录见
+  [docs/ORT-IO-REUSE-EXPERIMENT.md](docs/ORT-IO-REUSE-EXPERIMENT.md)。
 
-## 跑一遍（3 秒）
+## 跑一遍旧路径 demo（3 秒）
 
 ```bash
 ./build.sh && ./build/det_rt_demo
@@ -92,7 +172,7 @@ det-embodied-rt 端到端演示（30Hz 引擎 → 1kHz 控制环）
                  JerkLimiter  位置/速度/加速度/加加速度四重包络
 ```
 
-## 已验证（当前 Linux 本机 `./build.sh`：37 组 / 470 条 `CHECK` + 34 条 `CHECK_NEAR`，另加 ACT adapter 单测 64 条 `CHECK` + 9 条 `CHECK_NEAR`，全绿；ACT 后端 ORT CPU 另见下）
+## 已验证（`./build.sh`：37 组 / 470 条 `CHECK` + 34 条 `CHECK_NEAR`，另加 ACT adapter 单测 64 条 `CHECK` + 9 条 `CHECK_NEAR`，以及 skill runtime 单测 17 组 / 798 条 `CHECK`，全绿；本轮新增的 skill runtime 单测在本机 macOS clang++ 与 g++ 下验证；旧数字与 ACT 后端 ORT CPU 实测另见下）
 
 | 不变量 | 证据 |
 |---|---|
@@ -360,7 +440,7 @@ P99.9 能差一个量级）。要拿到干净对照，必须上 Linux 并把频�
 ## 构建
 
 ```bash
-./build.sh                     # 只用 clang++，无需 cmake
+./build.sh                     # 只用 clang++，无需 cmake；依次跑 test_core / test_act_adapter / test_skill_runtime
 # 或
 cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 ```
@@ -368,6 +448,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 `build.sh` 会编译并直接跑测试；`./build/det_rt_bench` 打印上表；
 `./build/det_rt_timeline_demo` 打印持续供给/中途断供两条时间线与拒收矩阵；
 `./build/det_rt_pipeline_demo` 打印七模块决策链。
+默认 CMake 构建新增 `test_skill_runtime`（ctest 名 `det_rt_skill_runtime`）。
 
 **ACT 后端（可选，默认构建不变）**：
 
@@ -376,13 +457,14 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 ./build_act.sh --trt [--engine PATH --tolerance X]   # 板端：需要系统 TensorRT/CUDA；本机无 CUDA 会明确报错退出 1
 ```
 
-`test_act_adapter`（零第三方依赖）默认构建：`./build.sh` 与默认 CMake/ctest 都会跑；`DET_RT_ENABLE_ONNXRUNTIME` 默认 OFF，启用后新增 `det_rt_act_runner`（ORT/TensorRT），核心 37 组回归不变。
+`test_act_adapter` 与 `test_skill_runtime`（均零第三方依赖）默认构建：`./build.sh` 与默认 CMake/ctest 都会跑；`DET_RT_ENABLE_ONNXRUNTIME` 默认 OFF，启用后新增 `det_rt_act_runner`（ORT/TensorRT），核心 37 组回归不变。
 推送到 GitHub 后 `.github/workflows/ci.yml` 会用同一条 `./build.sh` 在 ubuntu-24.04 + clang 上复跑。
 
 ## 没验证的部分（别当成已完成）
 
 | 项 | 状态 |
 |---|---|
+| 跨环境智能体执行运行时（`skill_runtime.hpp`，CUA/RUA 协议） | 仅 C++20 单线程状态机 + 确定性 fake backend 单测（17 组 / 798 CHECK）；**尚未与 Workbench 真实联调**；CUA 未接真实浏览器/桌面，RUA 未接真实模型/机器人/硬件，未接真实异步后端，无真机或实时期限证据；工具授权不在运行时内 |
 | CUDA 12.4+ Green Contexts SM 切片（`sm_partition.hpp`） | 只有 `DET_RT_ENABLE_CUDA=ON` 才编译；本机无 NVIDIA 驱动，**未编译过**，Linux + Orin 上首次构建需核对 CUDA 头文件 |
 | TensorRT 真实引擎 | **ACT 路径**：`TrtActEngine`（TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3`）代码与板端命令已就绪（[ACT-BACKEND](docs/ACT-BACKEND.md) §6–§8），但本机无 GPU/CUDA/TRT SDK：**未链接、未运行、未做 CMake TRT 全量构建**（仅头文件级编译检查）；旧 `examples/tensorrt_engine/` 与 `trt_gpu_allocator.hpp` 仍未编译 |
 | Jetson Orin（`aarch64`）实测 | 未做；README 里没有任何 Orin 数字 |
@@ -398,6 +480,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 
 | 文件 | 职责 |
 |---|---|
+| `include/det_rt/skill_runtime.hpp` | 跨环境智能体执行运行时（CUA/RUA 共用协议）：`SkillDomain` / `SkillRequest` / `SkillResult`、有界 FIFO、期限/过期、去重、取消确认、单在途、有界事件与记录（header-only） |
+| `docs/SKILL-PROTOCOL.md` | CUA/RUA 共用的 `SkillRequest → SkillResult` 执行管理协议：类型、状态机、domain 行为、容量/去重窗口、测试映射与未验证边界 |
+| `tests/test_skill_runtime.cpp` | 跨环境技能执行运行时单测：17 组 / 798 CHECK（含 4 组 CUA/RUA 跨环境测试），确定性 fake backend，无线程/模型/硬件 |
 | `include/det_rt/engine.hpp` | 引擎层边界：`ObsFrame` / `ActionChunkOut` / `IEngine` + 无依赖替身 |
 | `include/det_rt/roofline.hpp` | Roofline 定界：算术强度 vs 机器平衡点，判断带宽受限还是算力受限 |
 | `include/det_rt/placement.hpp` | CPU/加速器放置决策：搬运成本 + 启动开销 vs 截止时间 |
@@ -424,6 +509,10 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/act_ort_engine.cpp` | `OrtActEngine`：ORT C++ CPU provider，按名绑定 image/state → actions，固定 shape/float32 校验 |
 | `src/act_trt_engine.cpp` | `TrtActEngine`：TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3` + pinned host + stream（**仅板端**；本机未链接/运行） |
 | `src/det_rt_act_runner.cpp` | ACT CLI：`--parity / --benchmark / --timeline / --live`，`--json` 输出（schema `det-rt-act-runner/1`） |
+| `src/act_runtime_bridge.cpp` | 常驻 ACT 推理桥：stdin/stdout 二进制协议（READY 握手 + 88B 请求头/RGB + 40B 响应头/100×14 动作），供仿真闭环按帧调用 |
+| `src/det_rt_skill_runner.cpp` | CUA/RUA `SkillRuntime` 的 stdin/stdout 行协议入口（供 Workbench RUA/CUA Console 实时联动调用；`./build.sh` 编译为 `build/det_rt_skill_runner`） |
+| `experiments/closed_loop/` | ACT + gym-aloha 仿真闭环：动作块有效期契约、`--policy-backend python|ort`、回归测试（旧 evidence 不入库） |
+| `docs/ORT-IO-REUSE-EXPERIMENT.md` | ORT 输入/输出预分配复用 A/B 实验（macOS arm64 + ORT 1.32.0；负结果，改动已撤销） |
 | `tests/test_act_adapter.cpp` | 归一化/反归一化/RTC 适配：64 CHECK + 9 CHECK_NEAR |
 | `build_act.sh` | ACT 后端构建（ORT 自动获取 / `--trt` 板端） |
 | `tests/fixtures/act/` | ACT parity fixtures（8 文件，1.88 MB）：raw RGB + raw state + 已反归一化 expected + manifest |
@@ -453,8 +542,9 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 
 ## 下一步
 
-1. **板端 TRT**：上 Orin / x86 GPU 后按 [ACT-BACKEND](docs/ACT-BACKEND.md) §7 与交付包 `board/BOARD-RUNBOOK.md` 构建 fp32 parity / fp16 perf engine，
+1. **CUA/RUA 联调**：把 Workbench 的受限工具调用映射为 `SkillRequest`（按领域填 `ComputerUse` / `RobotUse`），用真实异步后端实现 `SkillBackend` 并回喂 `SkillReport`，消费 `result(request_id)` 与事件流，补端到端追踪；联调前不宣称与 Workbench、真实浏览器/桌面或硬件已打通。
+2. **板端 TRT**：上 Orin / x86 GPU 后按 [ACT-BACKEND](docs/ACT-BACKEND.md) §7 与交付包 `board/BOARD-RUNBOOK.md` 构建 fp32 parity / fp16 perf engine，
    跑 `--parity`（1e-3）、`--benchmark`、`--timeline`、`--live`；板端结果回填 `BOARD-EVIDENCE.md`，未实测前不写 TRT/Orin 数字。
-2. **ACT 闭环对齐**：同 seed 对比 det 引擎路径与原生 `lerobot-eval` 的 success/max_reward/视频；再进 2×3 联合实验（见交付包 `act-baseline/README.md` §8）。
-3. **CUDA/Green Contexts**：在有 NVIDIA 卡的 Linux 上 `DET_RT_ENABLE_CUDA=ON` 编过 `sm_partition.hpp`、`trt_gpu_allocator.hpp`，补失败路径单测。
-4. **真实相机/板端**：接 `V4L2`/`dma-buf` 句柄与真实采集/推理/交接时间戳，核对 `start_ns` 是否真为观测采集时刻；跑 Orin `det_rt_bench`/`det_rt_uma_bench`（与 M5 历史记录分开标注）。
+3. **ACT 闭环对齐**：同 seed 对比 det 引擎路径与原生 `lerobot-eval` 的 success/max_reward/视频；再进 2×3 联合实验（见交付包 `act-baseline/README.md` §8）。
+4. **CUDA/Green Contexts**：在有 NVIDIA 卡的 Linux 上 `DET_RT_ENABLE_CUDA=ON` 编过 `sm_partition.hpp`、`trt_gpu_allocator.hpp`，补失败路径单测。
+5. **真实相机/板端**：接 `V4L2`/`dma-buf` 句柄与真实采集/推理/交接时间戳，核对 `start_ns` 是否真为观测采集时刻；跑 Orin `det_rt_bench`/`det_rt_uma_bench`（与 M5 历史记录分开标注）。
