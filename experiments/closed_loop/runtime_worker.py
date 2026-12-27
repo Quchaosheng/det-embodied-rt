@@ -157,13 +157,16 @@ class RuntimeWorker:
     def poll(self, timeout: float = 0.0) -> bool:
         return bool(select.select([self._out_fd], [], [], timeout)[0])
 
-    def recv(self, *, deadline: float | None = None, timeout: float = 30.0):
+    def recv(self, *, deadline: float | None = None, timeout: float = 180.0):
         """Read one response. With `deadline` (monotonic) the whole response —
         header + body — must arrive before it, otherwise the bridge is killed
         and RuntimeError is raised. Without it the legacy 180s bound applies."""
         self._check_alive()
         if deadline is None:
-            return self._recv_with_timeout(180.0, None)
+            try:
+                return self._recv_with_timeout(timeout, None)
+            except TimeoutError:
+                self._fail("ACT runtime bridge response timeout (bridge terminated)")
         try:
             msg = self._recv_with_timeout(max(deadline - time.monotonic(), 0.0), deadline)
         except TimeoutError:
@@ -173,9 +176,10 @@ class RuntimeWorker:
         return msg
 
     def _recv_with_timeout(self, timeout: float, deadline: float | None):
-        def step_limit(fallback: float) -> float:
-            if deadline is None:
-                return fallback
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+
+        def step_limit(_fallback: float) -> float:
             return max(deadline - time.monotonic(), 0.0)
 
         header = self._read_exact(RESP_HEADER.size, step_limit(timeout))
@@ -230,6 +234,10 @@ class RuntimeWorker:
         self._terminate()
         raise RuntimeError(message)
 
+    def abort(self, message: str) -> None:
+        """Terminate the bridge and raise fail-closed; used when a caller-owned deadline expires."""
+        self._fail(message)
+
     def _terminate(self) -> None:
         """Kill a stuck bridge immediately (timeout path must not wait 5 s)."""
         try:
@@ -244,6 +252,11 @@ class RuntimeWorker:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        try:
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
         try:
@@ -260,3 +273,8 @@ class RuntimeWorker:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        try:
+            if self.proc.stdout is not None:
+                self.proc.stdout.close()
+        except Exception:
+            pass

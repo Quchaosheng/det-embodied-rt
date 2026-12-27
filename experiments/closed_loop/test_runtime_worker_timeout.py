@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import struct
+import os
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,9 @@ FAKE_BRIDGE = textwrap.dedent(
     RESP_MAGIC = b"ACTR"
     mode = sys.argv[1]
     sys.stdout.write("READY 1.25\\n"); sys.stdout.flush()
+    if mode == "wait_eof":
+        sys.stdin.buffer.read()
+        sys.exit(0)
     if mode == "silent_no_read":
         # 从不读 stdin：900 KiB 请求填满管道，阻塞写会永远卡住；带期限的 send 必须按时返回。
         time.sleep(60)
@@ -93,6 +97,48 @@ def alive(proc: subprocess.Popen) -> bool:
     return proc.poll() is None
 
 
+class FakeSilentWorker:
+    """Runner-facing worker whose stdout is never readable and whose abort is explicit."""
+
+    def __init__(self) -> None:
+        self.sends = 0
+        self.aborts = 0
+
+    def send(self, obs, task, **kwargs) -> None:
+        self.sends += 1
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        return False
+
+    def recv(self, **kwargs):
+        raise AssertionError("recv must not block when the bridge stdout is silent")
+
+    def abort(self, message: str) -> None:
+        self.aborts += 1
+        raise RuntimeError(message)
+
+
+class FakeEnv:
+    def __init__(self) -> None:
+        self.state = np.zeros((1, 14), dtype=np.float32)
+        self.rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    def reset(self, seed=None):
+        return {"observation.images.top": self.rgb, "observation.state": self.state.copy()}, {}
+
+    def call(self, name):
+        return ["AlohaTransferCube-v0"]
+
+    def step(self, action):
+        return (
+            {"observation.images.top": self.rgb, "observation.state": self.state.copy()},
+            np.array([0.0], dtype=np.float32),
+            np.array([False]),
+            np.array([False]),
+            {"is_success": [False]},
+        )
+
+
 def run_case(bridge: str, mode: str, timeout: float) -> tuple[float, RuntimeError | None, RuntimeWorker]:
     worker = RuntimeWorker([sys.executable, bridge, mode])
     t0 = time.monotonic()
@@ -110,6 +156,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="act-worker-") as tmp:
         bridge = str(Path(tmp) / "fake_bridge.py")
         Path(bridge).write_text(FAKE_BRIDGE, encoding="utf-8")
+        baseline = Path(tmp) / "act-baseline"
+        (baseline / "export").mkdir(parents=True)
+        os.environ["ACT_BASELINE_DIR"] = str(baseline)
+        import run_closed_loop as cl
 
         # 1) 响应头都没来：必须在绝对期限附近失败，并且子进程已回收
         elapsed, error, worker = run_case(bridge, "headers_only", 0.6)
@@ -198,6 +248,74 @@ def main() -> int:
             worker.close()
         checks += 1
         print("[PASS] realtime send/recv within deadline returns actions")
+
+        # 9) 显式 timeout 在没有 deadline 时必须生效，而不是静默回落到 180s。
+        worker = RuntimeWorker([sys.executable, bridge, "headers_only"])
+        try:
+            worker.send(OBS, [])
+            assert worker.poll(0.6)
+            t0 = time.monotonic()
+            try:
+                worker.recv(timeout=0.2)
+            except RuntimeError as exc:
+                assert "timeout" in str(exc).lower(), exc
+            else:
+                raise AssertionError("recv(timeout=...) must time out")
+            assert time.monotonic() - t0 < 1.0
+            assert not alive(worker.proc)
+        finally:
+            worker.close()
+        checks += 1
+        print("[PASS] recv(timeout=...) is honored without a deadline")
+
+        # 10) 静默桥可以由调用方立即 abort 并回收。
+        worker = RuntimeWorker([sys.executable, bridge, "hang"])
+        t0 = time.monotonic()
+        try:
+            worker.abort("ACT runtime bridge response timeout (bridge terminated)")
+        except RuntimeError as exc:
+            assert "timeout" in str(exc).lower(), exc
+        else:
+            raise AssertionError("abort must raise fail-closed")
+        assert time.monotonic() - t0 < 1.0
+        assert not alive(worker.proc)
+        checks += 1
+        print("[PASS] abort terminates a silent bridge immediately")
+
+        # 11) 事件循环在 stdout 永远不可读时也必须按绝对期限失败，而不是等到回合结束。
+        runner = object.__new__(cl.ClosedLoopRunner)
+        runner.policy_backend = "ort"
+        runner.response_timeout_s = 0.03
+        runner.worker = FakeSilentWorker()
+        runner.bridge_cmd = None
+        runner.per_step_dir = None
+        runner.verbose = False
+        runner._envs = {6: FakeEnv()}
+        cfg = cl.EpisodeConfig(name="silent_deadline", mode="realtime", strategy="timestamped", seed=0,
+                               episode_length=6, extra_ms=0.0, request_period=100)
+        result = runner.run_realtime(cfg)
+        assert runner.worker.aborts >= 1
+        assert result["requests_sent"] == 1
+        assert any("response deadline exceeded" in e for e in result["inference_errors"])
+        checks += 1
+        print("[PASS] run_realtime enforces deadline for a silent bridge")
+
+        # 12) 桥死亡后 runner 能重新拉起；新进程通过 READY 握手并保持存活。
+        bridge_cmd = [sys.executable, bridge, "wait_eof"]
+        old = RuntimeWorker(bridge_cmd)
+        try:
+            old.abort("simulated bridge failure")
+        except RuntimeError:
+            pass
+        assert not alive(old.proc)
+        runner = object.__new__(cl.ClosedLoopRunner)
+        runner.bridge_cmd = bridge_cmd
+        runner.worker = old
+        runner._restart_worker()
+        assert runner.worker is not old and alive(runner.worker.proc)
+        runner.worker.close()
+        checks += 1
+        print("[PASS] runner restarts a dead bridge after failure")
     print(f"runtime worker timeout: {checks} checks PASS")
     return 0
 

@@ -8,8 +8,11 @@ baseline 顺序执行、未知策略；以及用假环境/假 worker 直接跑�
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 import types
+from pathlib import Path
 
 from action_handoff import is_chunk_live, select_step
 
@@ -91,6 +94,11 @@ class _FakeWorker:
 
 def _install_stubs() -> None:
     """在导入 run_closed_loop 前替换 numpy/torch/lerobot，测试不需要真实依赖。"""
+    baseline = os.environ.get("ACT_BASELINE_DIR")
+    if not baseline or not Path(baseline).is_dir():
+        stub = Path(tempfile.mkdtemp(prefix="act-baseline-stub-")) / "export"
+        stub.mkdir(parents=True)
+        os.environ["ACT_BASELINE_DIR"] = str(stub.parent)
     np_stub = types.ModuleType("numpy")
     np_stub.ndarray = _Arr
     np_stub.float32 = float

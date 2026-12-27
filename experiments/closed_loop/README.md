@@ -15,7 +15,7 @@
 | `action_handoff.py` | 动作块有效期契约 `[request_tick, request_tick+100)` 与选步纯函数（两种策略共用） |
 | `runtime_worker.py` | 常驻 C++ 运行时客户端：与 `det_rt_act_bridge` 的 stdin/stdout 二进制协议，接口对齐 `PolicyWorker` |
 | `test_action_handoff.py` | 离线回归（纯标准库）：第 99/100/101 拍、跨回合迟到、两种策略、异步预取；用假环境直接跑 `run_realtime` |
-| `test_runtime_worker_timeout.py` | 实时路径 `send/recv` 期限回归：bridge 不读 stdin（管道写阻塞）、响应体卡住、慢但在期限内成功 |
+| `test_runtime_worker_timeout.py` | 实时路径期限回归：bridge 不读 stdin（管道写阻塞）、静默 stdout、响应体卡住、慢但在期限内成功、abort 回收与 runner 重启 |
 | `test_runtime_bridge.py` | 端到端（需 numpy + 已构建 bridge + ONNX）：fixture 对齐 PyTorch 参考，并验证 `run_realtime` / `run_simulated` 消费 C++ Runtime 输出 |
 
 ## 外部资产（不入库）
@@ -85,7 +85,7 @@ dof=14, infer_ms）+ `status==0` 时 100×14 little-endian float32（反归一�
 
 ```bash
 python3 test_action_handoff.py            # 纯标准库，无需模型/venv；46 checks（含 smoke 提前成功判定、异步预取）
-python3 test_runtime_worker_timeout.py    # 需 numpy；8 checks（send 阻塞写、半包响应、慢但及时）
+python3 test_runtime_worker_timeout.py    # 需 numpy；12 checks（静默桥绝对期限、send 阻塞写、半包响应、abort/重启、慢但及时）
 python3 test_runtime_bridge.py            # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
 ```
 

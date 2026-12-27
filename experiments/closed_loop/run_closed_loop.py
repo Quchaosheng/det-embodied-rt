@@ -358,6 +358,18 @@ class ClosedLoopRunner:
     def close(self) -> None:
         self.worker.close()
 
+    def _restart_worker(self) -> None:
+        """Recreate a dead bridge after a timeout/exit; fail-closed callers keep the episode bounded."""
+        if self.bridge_cmd is None:
+            return
+        from runtime_worker import RuntimeWorker
+
+        try:
+            self.worker.close()
+        except Exception:
+            pass
+        self.worker = RuntimeWorker(self.bridge_cmd)
+
     def _env(self, episode_length: int):
         if episode_length not in self._envs:
             from lerobot.envs.configs import AlohaEnvConfig
@@ -530,25 +542,42 @@ class ClosedLoopRunner:
                     # prefetch 且 worker 仍忙：不发新请求，也不推进 next_request_tick；
                     # 待 worker 空闲后的下一拍立即补发。慢推理是传输延迟，不记为调度失败。
 
-            if pending is not None and pending["chunk"] is None and pending["error"] is None and self.worker.poll(0):
-                try:
-                    if getattr(self, "policy_backend", "python") in ("ort", "trt"):
-                        msg = self.worker.recv(deadline=pending["response_deadline"])
+            if pending is not None and pending["chunk"] is None and pending["error"] is None:
+                bridge_backend = getattr(self, "policy_backend", "python") in ("ort", "trt")
+                if bridge_backend and time.monotonic() >= pending["response_deadline"]:
+                    # A silent bridge never makes stdout readable; enforce the absolute
+                    # deadline here instead of waiting for poll() to report data.
+                    try:
+                        self.worker.abort("ACT runtime bridge response timeout (bridge terminated)")
+                    except Exception as exc:
+                        pending["error"] = f"response deadline exceeded: {type(exc).__name__}: {exc}"
                     else:
-                        msg = self.worker.recv()
-                except Exception as exc:
-                    pending["error"] = f"{type(exc).__name__}: {exc}"
-                else:
-                    if msg[0] == "ok":
-                        pending["chunk"] = msg[1]
-                        pending["infer_ms"] = float(msg[2])
-                        pending["response_ns"] = time.perf_counter_ns()
-                        pending["ready_wall"] = time.perf_counter() + cfg.extra_ms / 1000.0
+                        pending["error"] = "response deadline exceeded"
+                elif self.worker.poll(0):
+                    try:
+                        if bridge_backend:
+                            msg = self.worker.recv(deadline=pending["response_deadline"])
+                        else:
+                            msg = self.worker.recv()
+                    except Exception as exc:
+                        pending["error"] = f"{type(exc).__name__}: {exc}"
                     else:
-                        pending["error"] = msg[1]
+                        if msg[0] == "ok":
+                            pending["chunk"] = msg[1]
+                            pending["infer_ms"] = float(msg[2])
+                            pending["response_ns"] = time.perf_counter_ns()
+                            pending["ready_wall"] = time.perf_counter() + cfg.extra_ms / 1000.0
+                        else:
+                            pending["error"] = msg[1]
 
             if pending is not None and pending["error"] is not None:
                 inference_errors.append(pending["error"])
+                proc = getattr(self.worker, "proc", None)
+                if self.bridge_cmd is not None and proc is not None and proc.poll() is not None:
+                    try:
+                        self._restart_worker()
+                    except Exception as exc:
+                        inference_errors.append(f"restart: {type(exc).__name__}: {exc}")
                 pending = None
 
             if pending is not None and pending["chunk"] is not None and time.perf_counter() >= pending["ready_wall"]:
@@ -673,7 +702,7 @@ class ClosedLoopRunner:
             # A request was in flight when the episode ended; drain it so the pipe stays clean.
             if self.worker.poll(5.0):
                 try:
-                    self.worker.recv()
+                    self.worker.recv(timeout=5.0)
                 except Exception:
                     pass
         if current is not None:
