@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ACT 运行时一键构建（det_rt_act_runner）：
-#   - 默认（ORT）：自动下载 ONNX Runtime C++ 1.32.0 到 third_party/（x64 或 aarch64），
-#     配置 build-act-ort，编译 runner，并用 act-baseline/export/act_aloha_fp32.onnx 跑 --parity。
+# ACT 运行时一键构建（det_rt_act_runner + det_rt_act_bridge）：
+#   - 默认（ORT）：自动下载 ONNX Runtime C++ 1.32.0 到 third_party/（Linux x64/aarch64、macOS arm64/x86_64），
+#     配置 build-act-ort，编译 runner/bridge，并用 act-baseline/export/act_aloha_fp32.onnx 跑 --parity。
 #   - --trt：用系统 / 指定路径的 CUDA + TensorRT 10 配置 build-act-trt（板端用；本机无卡时预期失败）。
 # 零依赖核心 ./build.sh 与 CMake 默认构建不受本脚本影响。
 set -euo pipefail
@@ -13,7 +13,22 @@ MODE="ort"
 JOBS="$( (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4) )"
 RUN_PARITY=1
 CLEAN=0
-ONNX_MODEL="${SCRIPT_DIR}/../act-baseline/export/act_aloha_fp32.onnx"
+default_onnx_model() {
+    if [ -n "${ACT_BASELINE_DIR:-}" ] && [ -f "${ACT_BASELINE_DIR}/export/act_aloha_fp32.onnx" ]; then
+        printf '%s\n' "${ACT_BASELINE_DIR}/export/act_aloha_fp32.onnx"
+        return
+    fi
+    local cand
+    for cand in "${SCRIPT_DIR}/../act-baseline/export/act_aloha_fp32.onnx" \
+                "${SCRIPT_DIR}/../支撑资料/act-baseline/export/act_aloha_fp32.onnx"; do
+        if [ -f "$cand" ]; then
+            printf '%s\n' "$cand"
+            return
+        fi
+    done
+    printf '%s\n' "${SCRIPT_DIR}/../act-baseline/export/act_aloha_fp32.onnx"
+}
+ONNX_MODEL="${ONNX_MODEL:-$(default_onnx_model)}"
 FIXTURES="${SCRIPT_DIR}/tests/fixtures/act"
 ORT_ROOT=""
 TRT_ROOT=""
@@ -34,7 +49,8 @@ build_act.sh — 构建 det-embodied-rt 的 ACT C++ 运行时（det_rt_act_runne
   --backend ort|trt     选择后端；等价于默认 / --trt。
   --trt                 等价于 --backend trt。
   --ort                 等价于 --backend ort。
-  --model <onnx>        ORT parity 使用的 ONNX；默认 ../act-baseline/export/act_aloha_fp32.onnx。
+  --model <onnx>        ORT parity 使用的 ONNX；默认自动找 ../act-baseline 或 ../支撑资料/act-baseline
+                        下的 export/act_aloha_fp32.onnx（也可设 ACT_BASELINE_DIR）。
   --fixtures <dir>      fixtures 目录；默认 tests/fixtures/act。
   --engine <engine>     TRT 模式下若给出且存在，构建后用它跑 --parity（fp32 引擎用 --tolerance 1e-3，
                         fp16 引擎建议 --tolerance 5e-2）。
@@ -49,6 +65,7 @@ build_act.sh — 构建 det-embodied-rt 的 ACT C++ 运行时（det_rt_act_runne
 
 构建产物:
   build-act-ort/det_rt_act_runner   （ORT 后端；也可同时含 TRT）
+  build-act-ort/det_rt_act_bridge   （常驻推理桥，供仿真闭环按帧调用同一 ACT 运行时）
   build-act-trt/det_rt_act_runner   （TensorRT 后端）
   build-act-ort/act_parity.json     （默认自动跑 parity 时的 JSON 证据）
 
@@ -111,15 +128,18 @@ esac
 [ "$JOBS" -ge 1 ] || die "--jobs 必须是正整数"
 
 download_ort() {
-    local arch ort_arch url tarball dest_dir
+    local os arch ort_arch ort_lib url tarball dest_dir
+    os="$(uname -s)"
     arch="$(uname -m)"
-    case "$arch" in
-        x86_64|amd64) ort_arch="linux-x64" ;;
-        aarch64|arm64) ort_arch="linux-aarch64" ;;
-        *) die "不支持的 CPU 架构 '$arch'（支持 x86_64 与 aarch64）" ;;
+    case "${os}:${arch}" in
+        Linux:x86_64|Linux:amd64) ort_arch="linux-x64"; ort_lib="libonnxruntime.so" ;;
+        Linux:aarch64|Linux:arm64) ort_arch="linux-aarch64"; ort_lib="libonnxruntime.so" ;;
+        Darwin:arm64|Darwin:aarch64) ort_arch="osx-arm64"; ort_lib="libonnxruntime.dylib" ;;
+        Darwin:x86_64) ort_arch="osx-x86_64"; ort_lib="libonnxruntime.dylib" ;;
+        *) die "不支持的平台/架构 '${os}/${arch}'（支持 Linux x86_64/aarch64、macOS arm64/x86_64）" ;;
     esac
     dest_dir="${SCRIPT_DIR}/third_party/onnxruntime-${ort_arch}-${ORT_VERSION}"
-    if [ -f "${dest_dir}/include/onnxruntime_cxx_api.h" ] && [ -e "${dest_dir}/lib/libonnxruntime.so" ]; then
+    if [ -f "${dest_dir}/include/onnxruntime_cxx_api.h" ] && [ -e "${dest_dir}/lib/${ort_lib}" ]; then
         log "复用已下载的 ONNX Runtime: ${dest_dir}"
         ORT_ROOT="$dest_dir"
         return 0
@@ -138,7 +158,7 @@ download_ort() {
     fi
     tar -xzf "${tarball}" -C "${SCRIPT_DIR}/third_party"
     [ -f "${dest_dir}/include/onnxruntime_cxx_api.h" ] || die "解压后未找到 ${dest_dir}/include/onnxruntime_cxx_api.h"
-    [ -e "${dest_dir}/lib/libonnxruntime.so" ] || die "解压后未找到 ${dest_dir}/lib/libonnxruntime.so"
+    [ -e "${dest_dir}/lib/${ort_lib}" ] || die "解压后未找到 ${dest_dir}/lib/${ort_lib}"
     ORT_ROOT="$dest_dir"
 }
 
@@ -150,7 +170,9 @@ build_ort() {
         ort_dir="$ORT_ROOT"
     else
         [ -f "${ort_dir}/include/onnxruntime_cxx_api.h" ] || die "--ort-root '${ort_dir}' 缺少 include/onnxruntime_cxx_api.h"
-        [ -e "${ort_dir}/lib/libonnxruntime.so" ] || die "--ort-root '${ort_dir}' 缺少 lib/libonnxruntime.so"
+        if [ ! -e "${ort_dir}/lib/libonnxruntime.so" ] && [ ! -e "${ort_dir}/lib/libonnxruntime.dylib" ]; then
+            die "--ort-root '${ort_dir}' 缺少 lib/libonnxruntime.so 或 lib/libonnxruntime.dylib"
+        fi
         log "使用指定 ONNX Runtime: ${ort_dir}"
     fi
     [ "$CLEAN" = 1 ] && rm -rf "$build_dir"
@@ -159,10 +181,11 @@ build_ort() {
         -DCMAKE_BUILD_TYPE=Release \
         -DDET_RT_ENABLE_ONNXRUNTIME=ON \
         -DONNXRUNTIME_ROOT="$ort_dir"
-    log "编译全部目标（核心 + ACT adapter 测试 + det_rt_act_runner）"
+    log "编译全部目标（核心 + ACT adapter 测试 + det_rt_act_runner + det_rt_act_bridge）"
     cmake --build "$build_dir" -j "$JOBS"
     local bin="${build_dir}/det_rt_act_runner"
     [ -x "$bin" ] || die "构建完成但未找到 $bin"
+    [ -x "${build_dir}/det_rt_act_bridge" ] || die "构建完成但未找到 ${build_dir}/det_rt_act_bridge"
     log "运行 ctest（det_rt_core / det_rt_act_adapter / det_rt_act_cli_help）"
     ctest --test-dir "$build_dir" --output-on-failure
     log "构建成功: $bin"
