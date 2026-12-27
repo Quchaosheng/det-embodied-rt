@@ -184,7 +184,7 @@ RUA 请求只是把 `domain` 换成 `SkillDomain::RobotUse`；其余排队/期�
 
 ### CLI 行协议桥（供 Workbench「RUA / CUA Console」联动调用）
 
-`./build.sh` 同时编译 `build/det_rt_skill_runner`（[`src/det_rt_skill_runner.cpp`](../src/det_rt_skill_runner.cpp)）。它把同一个 `SkillRuntime<>` 包成 stdin/stdout 行协议，Python 后端（`apps/rua-console/serve.py`）逐行传入请求并解析返回的 JSON：
+`./build.sh` 同时编译 `build/det_rt_skill_runner`（[`src/det_rt_skill_runner.cpp`](../src/det_rt_skill_runner.cpp)）。它把同一个 `SkillRuntime<>` 包成 stdin/stdout 行协议，供外部调用方逐行传入请求并解析返回的 JSON。本文档提到的 `apps/rua-console/serve.py` 属于同工作区的独立仓库 `workbench-mobile-home-robot`，不在本仓库内；本仓库只提供这份行协议契约，尚未与该 Console 做过真实联调：
 
 ```text
 SUBMIT <request_id> <skill_id> <deadline_ns> <CUA|RUA|GENERIC> <now_ns>

@@ -83,6 +83,12 @@ FAKE_BRIDGE = textwrap.dedent(
         sys.stdout.buffer.write(struct.pack("<" + "f" * (100 * 14), *([0.5] * (100 * 14))))
         sys.stdout.buffer.flush()
         time.sleep(60)
+    elif mode == "echo_capture":
+        # 回显请求头里的 capture_ns，供调用方核对它没有被发送时间覆盖。
+        sys.stdout.buffer.write(RESP_HEADER.pack(RESP_MAGIC, 1, len(str(capture_ns).encode()), frame_id, 0, 0, 0.0))
+        sys.stdout.buffer.write(str(capture_ns).encode())
+        sys.stdout.buffer.flush()
+        time.sleep(60)
     """
 ).strip()
 
@@ -202,6 +208,22 @@ def main() -> int:
             worker.close()
         checks += 1
         print("[PASS] ok path returns actions and infer_ms")
+
+        # 5b) infer 显式传入的观测采集时间必须原样进入协议头，而不是被发送时间覆盖。
+        worker = RuntimeWorker([sys.executable, bridge, "echo_capture"])
+        try:
+            capture_ns = 1234567890123456789
+            try:
+                worker.infer(OBS, [], timeout=2.0, capture_ns=capture_ns)
+            except RuntimeError as exc:
+                # echo_capture 以 status=1 回显；错误消息也必须等于收到的时间戳。
+                assert str(capture_ns) in str(exc), exc
+            else:
+                raise AssertionError("echo_capture must return an error status carrying capture_ns")
+        finally:
+            worker.close()
+        checks += 1
+        print("[PASS] infer forwards an explicit observation capture_ns")
 
         # 6) 实时路径 send：bridge 从不读 stdin，900 KiB 请求超过管道容量，阻塞写会卡死；带期限必须按时失败并回收进程。
         worker = RuntimeWorker([sys.executable, bridge, "silent_no_read"])

@@ -69,6 +69,12 @@ struct ResponseHeader {
 };
 static_assert(sizeof(ResponseHeader) == 40, "响应头布局必须与 runtime_worker.py 一致");
 
+// stdout 是协议通道：写失败（对端已退出/管道断开）必须立刻停止推理并退出，
+// 不能把失败的 fwrite 当成已交付响应继续跑。
+bool write_stdout(const void* data, std::size_t bytes) {
+    return std::fwrite(data, 1, bytes, stdout) == bytes;
+}
+
 void usage(std::FILE* out) {
     std::fprintf(out,
                  "det_rt_act_bridge — 常驻 ACT C++ 推理进程（stdin/stdout 二进制协议）\n"
@@ -262,20 +268,31 @@ int main(int argc, char** argv) {
             const std::string msg = engine->stats().last_error.empty() ? "infer failed" : engine->stats().last_error;
             resp.status = 1;
             resp.msg_len = static_cast<std::uint32_t>(msg.size());
-            std::fwrite(&resp, 1, sizeof(resp), stdout);
-            std::fwrite(msg.data(), 1, msg.size(), stdout);
-            std::fflush(stdout);
+            if (!write_stdout(&resp, sizeof(resp)) || !write_stdout(msg.data(), msg.size()) ||
+                std::fflush(stdout) != 0) {
+                std::fprintf(stderr, "act_runtime_bridge: failed to write error response to stdout\n");
+                return 2;
+            }
             continue;
         }
         resp.status = 0;
         resp.msg_len = 0;
         resp.steps = static_cast<std::uint32_t>(det_rt::kActHorizon);
         resp.dof = static_cast<std::uint32_t>(det_rt::kActDof);
-        std::fwrite(&resp, 1, sizeof(resp), stdout);
-        for (std::size_t s = 0; s < det_rt::kActHorizon; ++s) {
-            std::fwrite(chunk.q[s].data(), sizeof(float), det_rt::kActDof, stdout);
+        if (!write_stdout(&resp, sizeof(resp))) {
+            std::fprintf(stderr, "act_runtime_bridge: failed to write response header to stdout\n");
+            return 2;
         }
-        std::fflush(stdout);
+        for (std::size_t s = 0; s < det_rt::kActHorizon; ++s) {
+            if (!write_stdout(chunk.q[s].data(), sizeof(float) * det_rt::kActDof)) {
+                std::fprintf(stderr, "act_runtime_bridge: failed to write response actions to stdout\n");
+                return 2;
+            }
+        }
+        if (std::fflush(stdout) != 0) {
+            std::fprintf(stderr, "act_runtime_bridge: failed to flush response to stdout\n");
+            return 2;
+        }
     }
     return 0;
 }

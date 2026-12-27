@@ -198,11 +198,14 @@ class RuntimeWorker:
         actions = np.frombuffer(raw, dtype="<f4").reshape(steps, dof).copy()
         return ("ok", actions, float(infer_ms))
 
-    def infer(self, obs_copy: dict, task: list[str], timeout: float = 30.0) -> tuple[np.ndarray, float]:
+    def infer(self, obs_copy: dict, task: list[str], timeout: float = 30.0,
+              *, capture_ns: int | None = None) -> tuple[np.ndarray, float]:
         # One absolute deadline covers send + wait + header/body read; any failure kills the bridge.
+        # capture_ns is the observation acquisition timestamp when the caller has it; omitting it
+        # falls back to send time (the old behaviour) and must not be mistaken for a measured age.
         deadline = time.monotonic() + timeout
         try:
-            payload = self._encode_next(obs_copy, task)
+            payload = self._encode_next(obs_copy, task, capture_ns=capture_ns)
             _write_all(self._in_fd, payload, deadline)
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not self.poll(remaining):

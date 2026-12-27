@@ -510,7 +510,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build -V
 | `src/act_trt_engine.cpp` | `TrtActEngine`：TensorRT 10 反序列化 .engine + `setTensorAddress` + `enqueueV3` + pinned host + stream（**仅板端**；本机未链接/运行） |
 | `src/det_rt_act_runner.cpp` | ACT CLI：`--parity / --benchmark / --timeline / --live`，`--json` 输出（schema `det-rt-act-runner/1`） |
 | `src/act_runtime_bridge.cpp` | 常驻 ACT 推理桥：stdin/stdout 二进制协议（READY 握手 + 88B 请求头/RGB + 40B 响应头/100×14 动作），供仿真闭环按帧调用 |
-| `src/det_rt_skill_runner.cpp` | CUA/RUA `SkillRuntime` 的 stdin/stdout 行协议入口（供 Workbench RUA/CUA Console 实时联动调用；`./build.sh` 编译为 `build/det_rt_skill_runner`） |
+| `src/det_rt_skill_runner.cpp` | CUA/RUA `SkillRuntime` 的 stdin/stdout 行协议入口（供外部调用方按协议对接；同工作区的 Workbench RUA/CUA Console 位于独立仓库 `workbench-mobile-home-robot`，本仓库尚未与它真实联调；`./build.sh` 编译为 `build/det_rt_skill_runner`） |
 | `experiments/closed_loop/` | ACT + gym-aloha 仿真闭环：动作块有效期契约、`--policy-backend python|ort`、回归测试（旧 evidence 不入库） |
 | `docs/ORT-IO-REUSE-EXPERIMENT.md` | ORT 输入/输出预分配复用 A/B 实验（macOS arm64 + ORT 1.32.0；负结果，改动已撤销） |
 | `tests/test_act_adapter.cpp` | 归一化/反归一化/RTC 适配：64 CHECK + 9 CHECK_NEAR |

@@ -715,7 +715,10 @@ class ClosedLoopRunner:
             "expired_chunks_rejected": rejected_expired,
             "inference_errors": inference_errors,
             "prefetch": prefetch,
-            "prefetched_chunks": sum(1 for c in chunks if c.get("ready_tick") is not None and c.get("request_tick", 0) > 0 and prefetch),
+            "prefetched_chunks": sum(
+                1 for c in chunks
+                if prefetch and c.get("accepted") and c.get("request_tick", 0) > 0
+            ),
         })
         result["missed_requests"] = missed_requests
         return result

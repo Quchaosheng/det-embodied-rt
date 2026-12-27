@@ -114,7 +114,8 @@ async 在当前块到期前 `prefetch_lead_ticks=40` 拍就发出下一块请求
 `next_request_tick = tick + 60`（`CHUNK_STEPS - lead`，即 2s 块每 1.2s 发一次请求）。
 
 新增输出 `closed_loop_prefetch_ab.json` / `.md`，字段 `prefetch`、`chunks_superseded`、
-`prefetched_chunks`、`action_jump_l1_{mean,max}` 与配对差 `paired_prefetch_ab`。
+`prefetched_chunks`（预取请求实际被接收的块数；过期/乱序拒收的块不计入）、
+`action_jump_l1_{mean,max}` 与配对差 `paired_prefetch_ab`。
 
 本地 CPU ORT 3 seeds × 3 额外延迟 × 2 策略 = 18 回合（2026-12-18，macOS arm64，threads=1，共享主机；
 仅验证机制与接线，不作成功率/显著性结论）：async 的队列空等均值 80/133/200ms，baseline 287/507/713ms；
