@@ -4,7 +4,7 @@
 每一行都能用 `./audit.sh` 或仓库里的文件核对。**"未做"就是未做，不粉饰。**
 
 > 2026-12-14 同步：本仓库当前在 Ubuntu 24.04 x86_64 + clang 18 上复跑，`./build.sh` 通过
-> **37 组 / 470 条 `CHECK`（+34 条 `CHECK_NEAR`）**；`tools/build_guard.sh` 的 Linux `LD_PRELOAD`
+> **38 组 / 488 条 `CHECK`（+36 条 `CHECK_NEAR`）**；`tools/build_guard.sh` 的 Linux `LD_PRELOAD`
 > 自测通过。下表保留各批原始范围，只更新与本机验证状态明显不符的条目；`bpf/`、简历等兄弟目录不在本仓库。
 
 | 批次 | 规划内容 | 现在的状态 | 证据 |
@@ -23,7 +23,7 @@ Mac 上的历史限制见 [MAC-LIMITS.md](MAC-LIMITS.md)。
 
 已经写出来的东西分三类，README 和文件头都标了：
 
-1. **本机跑过、有断言**：`tests/test_core.cpp` 37 组 / 470 条 `CHECK`（+34 条 `CHECK_NEAR`），
+1. **本机跑过、有断言**：`tests/test_core.cpp` 38 组 / 488 条 `CHECK`（+36 条 `CHECK_NEAR`），
    `./build.sh` 一条命令复现；时间契约、零分配口径与两条时间线 demo 都在其中。
 2. **写了但没编**：`trt_gpu_allocator.hpp`、`sm_partition.hpp` 的 CUDA 分支、`examples/tensorrt_engine/tensorrt_engine.cpp`。
    `tools/malloc_guard_preload.c` 已在 Linux 自测通过。

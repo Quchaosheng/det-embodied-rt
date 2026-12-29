@@ -14,6 +14,10 @@
 //   ORT/TensorRT 前向（actions[1,100,14] 归一化）-> act_unnormalize_actions（x*std+mean）
 //   -> 与 .expected.f32（已反归一化）比较。timeline/live 额外把块映射到
 //   RtcController<14,100,8>（20ms 步长、100 步=2s、1ms 伺服、hold_last=0）。
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,9 +37,20 @@
 #include <thread>
 #include <vector>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/mman.h>
+#endif
+
 #include "det_rt/act_adapter.hpp"
 #include "det_rt/act_aloha_stats.hpp"
 #include "det_rt/act_engine.hpp"
+#include "det_rt/jerk_limiter.hpp"
+#include "det_rt/malloc_guard.hpp"
 #include "det_rt/rtc_controller.hpp"
 
 static_assert(std::endian::native == std::endian::little,
@@ -77,6 +92,11 @@ struct Options {
     std::string json_path;
     int threads{0};
     int device{0};
+    int ctrl_cpu{-1};      // --ctrl-cpu：live 控制线程绑核（Linux）
+    int infer_cpu{-1};     // --infer-cpu：live 推理线程绑核（Linux）
+    bool mlock{false};     // --mlock：尽力 mlockall(MCL_CURRENT)，失败降级告警
+    bool jerk_limiter{false};           // --jerk-limiter：timeline/live 逐关节 JerkLimiter
+    std::string export_trace;           // --export-trace：live 的 CLOCK_MONOTONIC NDJSON 打点
 };
 
 void print_usage(std::FILE* out) {
@@ -99,7 +119,8 @@ void print_usage(std::FILE* out) {
         "  --benchmark   跑 N 次真实推理，统计 ms min/mean/P50/P95/P99/max（默认 --iterations 20 --warmup 3）。\n"
         "  --timeline    用实测（或 --latency-ms 指定）延迟驱动 RtcController<14,100,8>：50Hz/20ms 步长、\n"
         "                100 步=2s、1kHz 伺服、hold_last=0、supply_period=2000ms-latency（默认 --chunks 4）。\n"
-        "  --live        真实时钟 1kHz 控制线程 + 后台推理线程持续供给（默认 --seconds 5）。\n"
+        "  --live        真实时钟 1kHz 控制线程 + 后台推理线程持续供给（默认 --seconds 5）；\n"
+        "                可用 --ctrl-cpu/--infer-cpu 绑核、--mlock、--jerk-limiter、--export-trace。\n"
         "\n"
         "选项:\n"
         "  --backend ort|trt       后端；ort 用 --model 加载 ONNX，trt 用 --engine 加载 .engine。\n"
@@ -113,6 +134,12 @@ void print_usage(std::FILE* out) {
         "  --latency-ms X          timeline 指定推理延迟（毫秒）；默认实测均值。\n"
         "  --chunks K              timeline 供给块数（默认 4）。\n"
         "  --seconds S             live 运行秒数（默认 5）。\n"
+        "  --ctrl-cpu ID           live：把 1kHz 控制线程绑到 CPU ID（Linux pthread_setaffinity_np）。\n"
+        "  --infer-cpu ID          live：把推理线程绑到 CPU ID（Linux）。\n"
+        "  --mlock                 live：尽量 mlockall(MCL_CURRENT)，失败告警并继续（Linux）。\n"
+        "  --jerk-limiter          timeline/live：对 RTC 输出逐关节施加 JerkLimiter（默认关，用于对比）。\n"
+        "  --export-trace <path>   live：把推理线程 obs_capture/infer_start/infer_end/publish 与控制线程\n"
+        "                          servo_wake/rtc_tick/cmd_emit 的 CLOCK_MONOTONIC 纳秒事件写成 NDJSON。\n"
         "  --json <path>           把本次所有模式结果写入单个 JSON 对象（python3 json.load 可读）。\n"
         "  --threads N             ORT intra-op 线程数（0=ORT 默认；仅 --backend ort）。\n"
         "  --device N              TensorRT 设备号（默认 0；仅 --backend trt）。\n"
@@ -241,6 +268,32 @@ int parse_args(int argc, char** argv, Options& o, bool& help) {
                 return 2;
             }
             o.device = static_cast<int>(v);
+        } else if (a == "--ctrl-cpu") {
+            if (!need_value(i, a, value)) return 2;
+            long long v = 0;
+            if (!parse_int(value, v) || v < 0 || v > 4095) {
+                std::fprintf(stderr, "error: --ctrl-cpu must be in [0, 4095], got '%s'\n", value.c_str());
+                return 2;
+            }
+            o.ctrl_cpu = static_cast<int>(v);
+        } else if (a == "--infer-cpu") {
+            if (!need_value(i, a, value)) return 2;
+            long long v = 0;
+            if (!parse_int(value, v) || v < 0 || v > 4095) {
+                std::fprintf(stderr, "error: --infer-cpu must be in [0, 4095], got '%s'\n", value.c_str());
+                return 2;
+            }
+            o.infer_cpu = static_cast<int>(v);
+        } else if (a == "--mlock") {
+            o.mlock = true;
+        } else if (a == "--jerk-limiter") {
+            o.jerk_limiter = true;
+        } else if (a == "--export-trace") {
+            if (!need_value(i, a, o.export_trace)) return 2;
+            if (o.export_trace.empty()) {
+                std::fprintf(stderr, "error: --export-trace requires a non-empty path\n");
+                return 2;
+            }
         } else if (a == "--parity") {
             o.parity = true;
         } else if (a == "--benchmark") {
@@ -292,6 +345,10 @@ int parse_args(int argc, char** argv, Options& o, bool& help) {
     }
     if (!o.parity && !o.benchmark && !o.timeline && !o.live) {
         std::fprintf(stderr, "error: at least one mode is required (--parity, --benchmark, --timeline, --live)\n");
+        return 2;
+    }
+    if (!o.export_trace.empty() && !o.live) {
+        std::fprintf(stderr, "error: --export-trace requires --live\n");
         return 2;
     }
     return 0;
@@ -1096,8 +1153,186 @@ bool run_benchmark(IActEngine& engine, const CaseData& c, const Options& o, Benc
 }
 
 // ---------------------------------------------------------------------------
+// 线程隔离 / 追踪打点 / 运动学指标辅助
+// ---------------------------------------------------------------------------
+constexpr std::size_t kBoundaryWindowTicks = 12;  // 块切换后 12 拍（12ms）视为过渡窗口
+
+#if defined(__linux__)
+bool pin_current_thread(int cpu, std::string& err) {
+    if (cpu < 0) return true;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(static_cast<std::size_t>(cpu), &set);
+    const int rc = ::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+    if (rc != 0) {
+        err = "pthread_setaffinity_np(cpu=" + std::to_string(cpu) + ") failed: " + std::strerror(rc);
+        return false;
+    }
+    return true;
+}
+int current_cpu() noexcept {
+    const int c = ::sched_getcpu();
+    return c >= 0 ? c : -1;
+}
+#else
+bool pin_current_thread(int cpu, std::string&) {
+    (void)cpu;
+    return true;
+}
+int current_cpu() noexcept { return -1; }
+#endif
+
+std::int32_t current_pid() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+    return static_cast<std::int32_t>(::getpid());
+#else
+    return 0;
+#endif
+}
+
+// 与 RoboTraceOpt 对齐的最小追踪事件：CLOCK_MONOTONIC 纳秒时间戳（ts_ns/end_ns），
+// 瞬态事件 end_ns == ts_ns；thread=infer|ctrl。按 ts_ns 排序后逐行写成 NDJSON。
+struct TraceEvent {
+    std::uint64_t ts_ns{0};
+    std::uint64_t end_ns{0};
+    std::uint64_t frame_id{0};
+    std::uint64_t generation{0};
+    const char* name{""};
+    std::int32_t cpu{-1};
+    std::int32_t pid{0};
+    std::uint8_t thread{0};  // 0 = infer（推理线程），1 = ctrl（1kHz 控制线程）
+    bool ok{true};
+};
+
+bool write_trace_ndjson(const std::string& path, std::vector<TraceEvent>& events, std::string& err) {
+    std::stable_sort(events.begin(), events.end(),
+                     [](const TraceEvent& a, const TraceEvent& b) { return a.ts_ns < b.ts_ns; });
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        err = "cannot open trace output for writing: " + path;
+        return false;
+    }
+    char line[320];
+    for (const TraceEvent& e : events) {
+        const std::uint64_t end_ns = e.end_ns >= e.ts_ns ? e.end_ns : e.ts_ns;
+        const int n = std::snprintf(
+            line, sizeof(line),
+            "{\"ts_ns\":%llu,\"end_ns\":%llu,\"name\":\"%s\",\"thread\":\"%s\",\"frame_id\":%llu,"
+            "\"generation\":%llu,\"cpu\":%d,\"pid\":%d,\"ok\":%s}\n",
+            static_cast<unsigned long long>(e.ts_ns), static_cast<unsigned long long>(end_ns), e.name,
+            e.thread == 0 ? "infer" : "ctrl", static_cast<unsigned long long>(e.frame_id),
+            static_cast<unsigned long long>(e.generation), static_cast<int>(e.cpu), static_cast<int>(e.pid),
+            e.ok ? "true" : "false");
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(line)) {
+            err = "trace line formatting overflow";
+            return false;
+        }
+        f.write(line, static_cast<std::streamsize>(n));
+    }
+    if (!f) {
+        err = "failed while writing trace output: " + path;
+        return false;
+    }
+    return true;
+}
+
+// 每拍调用一次的增量运动学统计（全部栈上数组、无堆分配）：
+//   max_abs_delta_q / max_jerk             全窗口最大 |Δq|、|jerk|
+//   boundary_max_abs_delta_q / boundary_max_jerk  块切换后 kBoundaryWindowTicks 拍内的最大值
+//   max_tracking_error                     jerk 限幅输出相对 RTC 原始目标的最大偏差
+struct MotionMetrics {
+    bool have_prev{false};
+    bool have_vel{false};
+    bool have_acc{false};
+    std::array<double, det_rt::kActDof> prev_cmd{};
+    std::array<double, det_rt::kActDof> prev_vel{};
+    std::array<double, det_rt::kActDof> prev_acc{};
+    std::uint64_t prev_gen{0};
+    std::uint64_t boundaries{0};
+    std::size_t since_gen{0};
+    double max_abs_delta_q{0.0};
+    double boundary_max_abs_delta_q{0.0};
+    double max_jerk{0.0};
+    double boundary_max_jerk{0.0};
+    double max_tracking_error{0.0};
+
+    void update(const std::array<float, det_rt::kActDof>& cmd, const std::array<float, det_rt::kActDof>& target,
+                std::uint64_t generation, double dt_s) noexcept {
+        std::array<double, det_rt::kActDof> vel{};
+        std::array<double, det_rt::kActDof> acc{};
+        double delta = 0.0;
+        double jerk_tick = 0.0;
+        for (std::size_t j = 0; j < det_rt::kActDof; ++j) {
+            const double q = static_cast<double>(cmd[j]);
+            vel[j] = have_prev ? (q - prev_cmd[j]) / dt_s : 0.0;
+            acc[j] = have_vel ? (vel[j] - prev_vel[j]) / dt_s : 0.0;
+            if (have_acc) {
+                const double jk = (acc[j] - prev_acc[j]) / dt_s;
+                jerk_tick = std::max(jerk_tick, std::fabs(jk));
+            }
+            if (have_prev) delta = std::max(delta, std::fabs(q - prev_cmd[j]));
+            max_tracking_error = std::max(max_tracking_error, std::fabs(q - static_cast<double>(target[j])));
+        }
+        if (have_prev) {
+            max_abs_delta_q = std::max(max_abs_delta_q, delta);
+            if (generation != prev_gen) {
+                ++boundaries;
+                since_gen = 0;
+            } else {
+                ++since_gen;
+            }
+            if (since_gen < kBoundaryWindowTicks) {
+                boundary_max_abs_delta_q = std::max(boundary_max_abs_delta_q, delta);
+                if (have_acc) boundary_max_jerk = std::max(boundary_max_jerk, jerk_tick);
+            }
+        }
+        if (have_acc) max_jerk = std::max(max_jerk, jerk_tick);
+        for (std::size_t j = 0; j < det_rt::kActDof; ++j) prev_cmd[j] = static_cast<double>(cmd[j]);
+        prev_vel = vel;
+        prev_acc = acc;
+        prev_gen = generation;
+        have_prev = true;
+        have_vel = true;
+        have_acc = true;
+    }
+};
+
+// 对 RTC 输出逐关节施加 JerkLimiter；失败（非有限/非法输入）返回 false，由调用方 fail-closed。
+bool apply_jerk_limiter(std::array<det_rt::JerkLimiter, det_rt::kActDof>& limiters, bool& initialized,
+                        const std::array<float, det_rt::kActDof>& target, double dt_s,
+                        const det_rt::MotionLimits& limits,
+                        std::array<float, det_rt::kActDof>& out) noexcept {
+    if (!initialized) {
+        for (std::size_t j = 0; j < det_rt::kActDof; ++j) limiters[j].reset(static_cast<double>(target[j]));
+        initialized = true;
+    }
+    for (std::size_t j = 0; j < det_rt::kActDof; ++j) {
+        double y = 0.0;
+        if (!limiters[j].step(static_cast<double>(target[j]), dt_s, limits, y) || !std::isfinite(y)) {
+            return false;
+        }
+        out[j] = static_cast<float>(y);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // timeline：实测/指定延迟驱动 RtcController<14,100,8>
 // ---------------------------------------------------------------------------
+// 一组「过渡开/关 × jerk 限幅开/关」配置在给定块序列上的实测指标。
+struct TransitionVariant {
+    bool blend{true};
+    bool jerk_limiter{false};
+    std::uint64_t boundaries{0};
+    std::uint64_t downstream_commands{0};
+    std::uint64_t nonfinite_commands{0};
+    double max_abs_delta_q{0.0};
+    double boundary_max_abs_delta_q{0.0};
+    double max_jerk{0.0};
+    double boundary_max_jerk{0.0};
+    double max_tracking_error{0.0};
+};
+
 struct TimelineResult {
     bool executed{false};
     double latency_ms{0.0};
@@ -1129,7 +1364,83 @@ struct TimelineResult {
     std::uint64_t last_step{0};
     std::uint64_t downstream_commands{0};
     std::uint64_t nonfinite_commands{0};
+    // 块间过渡 / jerk 限幅实测指标（见 MotionMetrics）
+    bool jerk_limiter{false};
+    std::uint64_t boundaries{0};
+    double max_abs_delta_q{0.0};
+    double boundary_max_abs_delta_q{0.0};
+    double max_jerk{0.0};
+    double boundary_max_jerk{0.0};
+    double max_tracking_error{0.0};
+    double boundary_window_ms{0.0};
+    std::array<TransitionVariant, 4> transition_compare{};
 };
+
+template <typename Controller>
+bool timeline_chunk_to_rtc(const ActActionChunk& in, typename Controller::Chunk& out) noexcept {
+    if (in.step_period_ns == 0 || in.steps == 0 || in.steps > det_rt::kActHorizon ||
+        in.ready_ns < in.infer_start_ns || !det_rt::act_chunk_is_finite(in)) {
+        return false;
+    }
+    out.generation = in.generation;
+    out.source_frame_id = in.source_frame_id;
+    out.start_ns = in.start_ns;
+    out.step_period_ns = in.step_period_ns;
+    out.infer_start_ns = in.infer_start_ns;
+    out.ready_ns = in.ready_ns;
+    out.hold_last_ns = in.hold_last_ns;
+    out.steps = in.steps;
+    out.q = in.q;
+    return true;
+}
+
+template <std::size_t BlendTicks>
+bool run_timeline_variant(const std::vector<ActActionChunk>& chunks, std::uint64_t end_ns, bool use_jerk_limiter,
+                          TransitionVariant& out) {
+    using Controller = det_rt::RtcController<det_rt::kActDof, det_rt::kActHorizon, BlendTicks>;
+    Controller rtc;
+    std::array<float, det_rt::kActDof> raw{};
+    std::array<float, det_rt::kActDof> cmd{};
+    std::array<det_rt::JerkLimiter, det_rt::kActDof> limiters{};
+    bool limiter_init = false;
+    const det_rt::MotionLimits limits{};
+    const double dt_s = static_cast<double>(kServoNs) / 1.0e9;
+    MotionMetrics metrics;
+    std::size_t next = 0;
+    for (std::uint64_t t = 0; t < end_ns; t += kServoNs) {
+        while (next < chunks.size() && chunks[next].ready_ns <= t) {
+            typename Controller::Chunk rc{};
+            if (!timeline_chunk_to_rtc<Controller>(chunks[next], rc)) return false;
+            rtc.publish(rc);
+            ++next;
+        }
+        const bool ok = rtc.tick(t, kServoNs, 0, raw);
+        if (!ok) continue;
+        bool finite = true;
+        for (float v : raw) finite = finite && std::isfinite(v);
+        if (!finite) {
+            ++out.nonfinite_commands;
+            continue;
+        }
+        if (use_jerk_limiter) {
+            if (!apply_jerk_limiter(limiters, limiter_init, raw, dt_s, limits, cmd)) {
+                ++out.nonfinite_commands;
+                continue;
+            }
+        } else {
+            cmd = raw;
+        }
+        ++out.downstream_commands;
+        metrics.update(cmd, raw, rtc.generation(), dt_s);
+    }
+    out.boundaries = metrics.boundaries;
+    out.max_abs_delta_q = metrics.max_abs_delta_q;
+    out.boundary_max_abs_delta_q = metrics.boundary_max_abs_delta_q;
+    out.max_jerk = metrics.max_jerk;
+    out.boundary_max_jerk = metrics.boundary_max_jerk;
+    out.max_tracking_error = metrics.max_tracking_error;
+    return true;
+}
 
 bool measure_latency_ms(IActEngine& engine, const CaseData& c, int warmup, int samples, double& out_ms,
                         std::string& err) {
@@ -1217,7 +1528,12 @@ bool run_timeline(IActEngine& engine, const CaseData& c, const Options& o, Timel
     const std::uint64_t end_ns = static_cast<std::uint64_t>(o.chunks - 1) * supply_period_ns +
                                  det_rt::kActChunkSpanNs;
     ActRtcController rtc;
+    std::array<float, det_rt::kActDof> raw_cmd{};
     std::array<float, det_rt::kActDof> cmd{};
+    std::array<det_rt::JerkLimiter, det_rt::kActDof> limiters{};
+    bool limiter_init = false;
+    const det_rt::MotionLimits limits{};
+    const double dt_s = static_cast<double>(kServoNs) / 1.0e9;
     std::size_t next = 0;
     std::uint64_t downstream = 0;
     std::uint64_t nonfinite = 0;
@@ -1232,14 +1548,52 @@ bool run_timeline(IActEngine& engine, const CaseData& c, const Options& o, Timel
             rtc.publish(rc);
             ++next;
         }
-        const bool ok = rtc.tick(t, kServoNs, 0, cmd);
+        const bool ok = rtc.tick(t, kServoNs, 0, raw_cmd);
+        bool emitted = ok;
         if (ok) {
-            ++downstream;
             bool finite = true;
-            for (float v : cmd) finite = finite && std::isfinite(v);
-            if (!finite) ++nonfinite;
+            for (float v : raw_cmd) finite = finite && std::isfinite(v);
+            if (!finite) {
+                ++nonfinite;
+                emitted = false;
+            }
         }
+        if (emitted && o.jerk_limiter) {
+            if (!apply_jerk_limiter(limiters, limiter_init, raw_cmd, dt_s, limits, cmd)) {
+                ++nonfinite;
+                emitted = false;
+            }
+        } else if (emitted) {
+            cmd = raw_cmd;
+        }
+        if (emitted) ++downstream;
         ++ticks;
+    }
+
+    // 同一条块序列上再跑 4 个过渡/限幅配置：blend{on,off} × jerk_limiter{off,on}。
+    out.jerk_limiter = o.jerk_limiter;
+    out.boundary_window_ms = static_cast<double>(kBoundaryWindowTicks * kServoNs) / 1.0e6;
+    const std::array<bool, 4> blend_flags{true, false, true, false};
+    const std::array<bool, 4> jerk_flags{false, false, true, true};
+    for (std::size_t vi = 0; vi < out.transition_compare.size(); ++vi) {
+        TransitionVariant& v = out.transition_compare[vi];
+        v = TransitionVariant{};
+        v.blend = blend_flags[vi];
+        v.jerk_limiter = jerk_flags[vi];
+        const bool vok = blend_flags[vi] ? run_timeline_variant<8>(chunks, end_ns, jerk_flags[vi], v)
+                                         : run_timeline_variant<0>(chunks, end_ns, jerk_flags[vi], v);
+        if (!vok) {
+            err = "timeline transition variant rejected chunk (invalid chunk)";
+            return false;
+        }
+        if (blend_flags[vi] && jerk_flags[vi] == o.jerk_limiter) {
+            out.boundaries = v.boundaries;
+            out.max_abs_delta_q = v.max_abs_delta_q;
+            out.boundary_max_abs_delta_q = v.boundary_max_abs_delta_q;
+            out.max_jerk = v.max_jerk;
+            out.boundary_max_jerk = v.boundary_max_jerk;
+            out.max_tracking_error = v.max_tracking_error;
+        }
     }
 
     const auto& st = rtc.stats();
@@ -1290,6 +1644,17 @@ bool run_timeline(IActEngine& engine, const CaseData& c, const Options& o, Timel
         static_cast<unsigned long long>(out.nonfinite_commands),
         static_cast<unsigned long long>(out.last_generation),
         static_cast<unsigned long long>(out.last_step));
+    for (const TransitionVariant& v : out.transition_compare) {
+        std::printf(
+            "TIMELINE_TRANSITION blend=%s jerk_limiter=%s boundaries=%llu boundary_max_abs_delta_q=%.6g "
+            "boundary_max_jerk=%.6g max_abs_delta_q=%.6g max_jerk=%.6g max_tracking_error=%.6g "
+            "downstream=%llu nonfinite=%llu\n",
+            v.blend ? "on" : "off", v.jerk_limiter ? "on" : "off",
+            static_cast<unsigned long long>(v.boundaries), v.boundary_max_abs_delta_q, v.boundary_max_jerk,
+            v.max_abs_delta_q, v.max_jerk, v.max_tracking_error,
+            static_cast<unsigned long long>(v.downstream_commands),
+            static_cast<unsigned long long>(v.nonfinite_commands));
+    }
     return true;
 }
 
@@ -1322,6 +1687,7 @@ struct LiveResult {
     std::uint64_t last_generation{0};
     double tick_jitter_mean_us{0.0};
     double tick_jitter_p99_us{0.0};
+    double tick_jitter_p999_us{0.0};
     double tick_jitter_max_us{0.0};
     double tick_period_min_ms{0.0};
     double tick_period_mean_ms{0.0};
@@ -1335,6 +1701,24 @@ struct LiveResult {
     double infer_max_ms{0.0};
     std::uint64_t downstream_commands{0};
     std::uint64_t nonfinite_commands{0};
+    // 实时隔离 / 零分配 / 追踪 / 过渡指标
+    int ctrl_cpu{-1};
+    int infer_cpu{-1};
+    bool pin_attempted{false};
+    bool pin_ok{true};
+    bool mlock_requested{false};
+    bool mlock_ok{false};
+    bool jerk_limiter{false};
+    std::uint64_t ctrl_guard_allocations{0};
+    std::uint64_t ctrl_guard_violations{0};
+    std::uint64_t trace_events{0};
+    std::uint64_t boundaries{0};
+    double boundary_window_ms{0.0};
+    double max_abs_delta_q{0.0};
+    double boundary_max_abs_delta_q{0.0};
+    double max_jerk{0.0};
+    double boundary_max_jerk{0.0};
+    double max_tracking_error{0.0};
 };
 
 bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResult& out,
@@ -1343,6 +1727,32 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
     out.executed = true;
     out.seconds = o.seconds;
     out.servo_period_ms = static_cast<double>(kServoNs) / 1.0e6;
+    out.ctrl_cpu = o.ctrl_cpu;
+    out.infer_cpu = o.infer_cpu;
+    out.mlock_requested = o.mlock;
+    out.jerk_limiter = o.jerk_limiter;
+    out.boundary_window_ms = static_cast<double>(kBoundaryWindowTicks * kServoNs) / 1.0e6;
+
+#if !defined(__linux__)
+    if (o.ctrl_cpu >= 0 || o.infer_cpu >= 0) {
+        std::fprintf(stderr, "warning: --ctrl-cpu/--infer-cpu are only supported on Linux; ignored\n");
+    }
+    if (o.mlock) {
+        std::fprintf(stderr, "warning: --mlock is only supported on Linux; ignored\n");
+    }
+#endif
+
+    // 可选 --mlock：尽力而为；无权限/RLIMIT_MEMLOCK 不足时降级告警，不中断。
+#if defined(__linux__)
+    if (o.mlock) {
+        if (::mlockall(MCL_CURRENT) == 0) {
+            out.mlock_ok = true;
+        } else {
+            std::fprintf(stderr, "warning: --mlock: mlockall(MCL_CURRENT) failed: %s (continuing without mlock)\n",
+                         std::strerror(errno));
+        }
+    }
+#endif
 
     // 预热 1 次（不发布）：把模型首次分配/页表开销移出 live 窗口；live 的延迟只统计真实持续推理。
     {
@@ -1354,24 +1764,69 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
         }
     }
 
+    // 控制线程绑核：调用 run_live 的线程就是 1kHz 伺服控制线程。
+    if (o.ctrl_cpu >= 0) {
+        out.pin_attempted = true;
+#if defined(__linux__)
+        if (!pin_current_thread(o.ctrl_cpu, err)) return false;
+#endif
+    }
+    if (o.infer_cpu >= 0) out.pin_attempted = true;
+
+    // --export-trace 先探测可写性，避免跑完 live 才发现路径不可写。
+    const bool trace_on = !o.export_trace.empty();
+    if (trace_on) {
+        std::ofstream probe(o.export_trace, std::ios::binary | std::ios::trunc);
+        if (!probe) {
+            err = "cannot open trace output for writing: " + o.export_trace;
+            return false;
+        }
+    }
+
     ActRtcController rtc;
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> next_frame{1};
     std::vector<double> infer_latencies;
+    std::vector<TraceEvent> infer_events;
     std::uint64_t chunks_inferred = 0;
     std::uint64_t chunks_published = 0;
     std::uint64_t infer_failures = 0;
+    bool producer_pin_failed = false;
+    std::string producer_pin_err;
+    std::atomic<bool> producer_ready{false};
 
     std::thread producer([&]() {
+        if (o.infer_cpu >= 0) {
+#if defined(__linux__)
+            std::string perr;
+            if (!pin_current_thread(o.infer_cpu, perr)) {
+                producer_pin_failed = true;
+                producer_pin_err = perr;
+            }
+#endif
+        }
+        producer_ready.store(true, std::memory_order_release);
+        if (producer_pin_failed) return;
+
         ActObs obs = make_obs(c, 0, 0);
         while (!stop.load(std::memory_order_relaxed)) {
             obs.frame_id = next_frame.fetch_add(1, std::memory_order_relaxed);
             obs.capture_ns = det_rt::act_now_ns();
+            if (trace_on) {
+                infer_events.push_back(TraceEvent{obs.capture_ns, obs.capture_ns, obs.frame_id, 0,
+                                                  "obs_capture", current_cpu(), current_pid(), 0, true});
+            }
             ActActionChunk chunk{};
             const std::uint64_t t0 = det_rt::act_now_ns();
             const bool ok = engine.infer(obs, chunk);
             const std::uint64_t t1 = det_rt::act_now_ns();
             ++chunks_inferred;
+            if (trace_on) {
+                infer_events.push_back(
+                    TraceEvent{t0, t0, obs.frame_id, 0, "infer_start", current_cpu(), current_pid(), 0, true});
+                infer_events.push_back(
+                    TraceEvent{t1, t1, obs.frame_id, 0, "infer_end", current_cpu(), current_pid(), 0, ok});
+            }
             if (!ok) {
                 ++infer_failures;
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1383,24 +1838,57 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
                 continue;
             }
             rtc.publish(rc);  // 单写者（推理线程）-> 单读者（控制线程），三缓冲无锁
+            const std::uint64_t t2 = det_rt::act_now_ns();
             ++chunks_published;
             infer_latencies.push_back(static_cast<double>(t1 - t0) / 1.0e6);
+            if (trace_on) {
+                infer_events.push_back(TraceEvent{t2, t2, obs.frame_id, rc.generation, "publish", current_cpu(),
+                                                  current_pid(), 0, true});
+            }
         }
     });
+
+    // 等推理线程完成绑核（若有）再开始计时，避免首拍落在错误核上。
+    while (!producer_ready.load(std::memory_order_acquire)) std::this_thread::yield();
+    if (producer_pin_failed) {
+        stop.store(true, std::memory_order_relaxed);
+        producer.join();
+        err = "failed to pin inference thread: " + producer_pin_err;
+        return false;
+    }
 
     const auto start = std::chrono::steady_clock::now();
     const std::uint64_t start_ns = det_rt::act_now_ns();
     const std::uint64_t duration_ns = static_cast<std::uint64_t>(o.seconds * 1.0e9);
     const std::uint64_t end_ns = start_ns + duration_ns;
+    // 控制线程循环理论拍数（target < end_ns），预留 16 拍余量覆盖边界取整。
+    const std::size_t expected_ticks = static_cast<std::size_t>(duration_ns / kServoNs) + 16;
 
+    // 热路径所有容器在进入循环前一次性 reserve；循环内 push_back 不再触发堆分配。
     std::vector<double> jitter_us;
     std::vector<double> period_ms;
+    std::vector<TraceEvent> ctrl_events;
+    jitter_us.reserve(expected_ticks);
+    period_ms.reserve(expected_ticks);
+    if (trace_on) ctrl_events.reserve(expected_ticks * 3);
+
+    std::array<float, det_rt::kActDof> raw_cmd{};
     std::array<float, det_rt::kActDof> cmd{};
+    std::array<det_rt::JerkLimiter, det_rt::kActDof> limiters{};
+    bool limiter_init = false;
+    const det_rt::MotionLimits limits{};
+    const double dt_s = static_cast<double>(kServoNs) / 1.0e9;
+    MotionMetrics metrics;
     std::uint64_t ticks = 0;
     std::uint64_t downstream = 0;
     std::uint64_t nonfinite = 0;
     std::uint64_t prev_actual = 0;
     std::uint64_t k = 0;
+    const std::int32_t ctrl_pid = current_pid();
+
+    // 控制热路径零堆分配验证：thread_local guard 只锁本线程，推理线程的 ORT 分配互不影响。
+    det_rt::malloc_guard::reset();
+    det_rt::malloc_guard::lock();
     while (true) {
         const std::uint64_t target = start_ns + k * kServoNs;
         if (target >= end_ns) break;
@@ -1410,16 +1898,50 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
         jitter_us.push_back(std::fabs(jitter));
         if (k > 0) period_ms.push_back(static_cast<double>(actual - prev_actual) / 1.0e6);
         prev_actual = actual;
-        const bool ok = rtc.tick(actual, kServoNs, 0, cmd);
+        if (trace_on) {
+            ctrl_events.push_back(
+                TraceEvent{actual, actual, 0, rtc.generation(), "servo_wake", current_cpu(), ctrl_pid, 1, true});
+        }
+        const std::uint64_t tick_begin = trace_on ? det_rt::act_now_ns() : 0;
+        const bool ok = rtc.tick(actual, kServoNs, 0, raw_cmd);
+        const std::uint64_t tick_end = trace_on ? det_rt::act_now_ns() : 0;
+        const std::uint64_t generation = rtc.generation();
+        bool emitted = ok;
         if (ok) {
-            ++downstream;
             bool finite = true;
-            for (float v : cmd) finite = finite && std::isfinite(v);
-            if (!finite) ++nonfinite;
+            for (float v : raw_cmd) finite = finite && std::isfinite(v);
+            if (!finite) {
+                ++nonfinite;
+                emitted = false;
+            }
+        }
+        if (trace_on) {
+            ctrl_events.push_back(
+                TraceEvent{tick_begin, tick_end, 0, generation, "rtc_tick", current_cpu(), ctrl_pid, 1, ok});
+        }
+        if (emitted && o.jerk_limiter) {
+            if (!apply_jerk_limiter(limiters, limiter_init, raw_cmd, dt_s, limits, cmd)) {
+                ++nonfinite;
+                emitted = false;
+            }
+        } else if (emitted) {
+            cmd = raw_cmd;
+        }
+        if (emitted) {
+            ++downstream;
+            metrics.update(cmd, raw_cmd, generation, dt_s);
+            if (trace_on) {
+                ctrl_events.push_back(
+                    TraceEvent{tick_end, tick_end, 0, generation, "cmd_emit", current_cpu(), ctrl_pid, 1, true});
+            }
         }
         ++ticks;
         ++k;
     }
+    det_rt::malloc_guard::unlock();
+    out.ctrl_guard_allocations = det_rt::malloc_guard::allocations();
+    out.ctrl_guard_violations = det_rt::malloc_guard::violations();
+
     stop.store(true, std::memory_order_relaxed);
     producer.join();
 
@@ -1450,6 +1972,7 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
     out.last_generation = st.last_generation;
     out.tick_jitter_mean_us = mean_of(jitter_us);
     out.tick_jitter_p99_us = percentile(jitter_us, 99.0);
+    out.tick_jitter_p999_us = percentile(jitter_us, 99.9);
     out.tick_jitter_max_us = max_of(jitter_us);
     out.tick_period_min_ms = min_of(period_ms);
     out.tick_period_mean_ms = mean_of(period_ms);
@@ -1463,13 +1986,31 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
     out.infer_max_ms = max_of(out.infer_latency_ms);
     out.downstream_commands = downstream;
     out.nonfinite_commands = nonfinite;
+    out.boundaries = metrics.boundaries;
+    out.max_abs_delta_q = metrics.max_abs_delta_q;
+    out.boundary_max_abs_delta_q = metrics.boundary_max_abs_delta_q;
+    out.max_jerk = metrics.max_jerk;
+    out.boundary_max_jerk = metrics.boundary_max_jerk;
+    out.max_tracking_error = metrics.max_tracking_error;
+
+    if (trace_on) {
+        std::vector<TraceEvent> all;
+        all.reserve(infer_events.size() + ctrl_events.size());
+        all.insert(all.end(), infer_events.begin(), infer_events.end());
+        all.insert(all.end(), ctrl_events.begin(), ctrl_events.end());
+        if (!write_trace_ndjson(o.export_trace, all, err)) return false;
+        out.trace_events = static_cast<std::uint64_t>(all.size());
+    }
 
     std::printf(
         "LIVE backend=%s seconds=%.3f ticks=%llu expected=%llu actual=%llu valid_ratio=%.6f fail_closed=%llu "
         "chunks_inferred=%llu chunks_published=%llu chunks_accepted=%llu infer_failures=%llu "
         "infer_p50_ms=%.3f infer_p95_ms=%.3f infer_p99_ms=%.3f infer_mean_ms=%.3f "
-        "tick_jitter_mean_us=%.3f tick_jitter_p99_us=%.3f tick_jitter_max_us=%.3f "
-        "first_age_ms=%.3f max_age_ms=%.3f mean_age_ms=%.3f held_ticks=%llu downstream=%llu nonfinite=%llu\n",
+        "tick_jitter_mean_us=%.3f tick_jitter_p99_us=%.3f tick_jitter_p999_us=%.3f tick_jitter_max_us=%.3f "
+        "first_age_ms=%.3f max_age_ms=%.3f mean_age_ms=%.3f held_ticks=%llu downstream=%llu nonfinite=%llu "
+        "ctrl_cpu=%d infer_cpu=%d pin_ok=%d mlock=%d jerk_limiter=%d ctrl_guard_alloc=%llu "
+        "ctrl_guard_viol=%llu boundaries=%llu boundary_max_abs_delta_q=%.6g boundary_max_jerk=%.6g "
+        "max_abs_delta_q=%.6g max_jerk=%.6g max_tracking_error=%.6g trace_events=%llu\n",
         engine.backend(), out.seconds, static_cast<unsigned long long>(out.ticks),
         static_cast<unsigned long long>(out.expected_returns),
         static_cast<unsigned long long>(out.actual_returns), out.valid_ratio,
@@ -1479,10 +2020,20 @@ bool run_live(IActEngine& engine, const CaseData& c, const Options& o, LiveResul
         static_cast<unsigned long long>(out.chunks_accepted),
         static_cast<unsigned long long>(out.infer_failures), out.infer_p50_ms, out.infer_p95_ms,
         out.infer_p99_ms, out.infer_mean_ms, out.tick_jitter_mean_us, out.tick_jitter_p99_us,
-        out.tick_jitter_max_us, out.first_age_ms, out.max_age_ms, out.mean_age_ms,
+        out.tick_jitter_p999_us, out.tick_jitter_max_us, out.first_age_ms, out.max_age_ms, out.mean_age_ms,
         static_cast<unsigned long long>(out.held_ticks),
         static_cast<unsigned long long>(out.downstream_commands),
-        static_cast<unsigned long long>(out.nonfinite_commands));
+        static_cast<unsigned long long>(out.nonfinite_commands), out.ctrl_cpu, out.infer_cpu,
+        out.pin_ok ? 1 : 0, out.mlock_ok ? 1 : 0, out.jerk_limiter ? 1 : 0,
+        static_cast<unsigned long long>(out.ctrl_guard_allocations),
+        static_cast<unsigned long long>(out.ctrl_guard_violations),
+        static_cast<unsigned long long>(out.boundaries), out.boundary_max_abs_delta_q,
+        out.boundary_max_jerk, out.max_abs_delta_q, out.max_jerk, out.max_tracking_error,
+        static_cast<unsigned long long>(out.trace_events));
+    if (trace_on) {
+        std::printf("TRACE written: %s events=%llu\n", o.export_trace.c_str(),
+                    static_cast<unsigned long long>(out.trace_events));
+    }
     return true;
 }
 
@@ -1628,6 +2179,49 @@ void emit_timeline(JsonWriter& w, const TimelineResult& t) {
     w.u64(t.downstream_commands);
     w.key("nonfinite_commands");
     w.u64(t.nonfinite_commands);
+    w.key("jerk_limiter");
+    w.boolean(t.jerk_limiter);
+    w.key("boundaries");
+    w.u64(t.boundaries);
+    w.key("boundary_window_ms");
+    w.num(t.boundary_window_ms);
+    w.key("max_abs_delta_q");
+    w.num(t.max_abs_delta_q);
+    w.key("boundary_max_abs_delta_q");
+    w.num(t.boundary_max_abs_delta_q);
+    w.key("max_jerk");
+    w.num(t.max_jerk);
+    w.key("boundary_max_jerk");
+    w.num(t.boundary_max_jerk);
+    w.key("max_tracking_error");
+    w.num(t.max_tracking_error);
+    w.key("transition_compare");
+    w.begin_array();
+    for (const TransitionVariant& v : t.transition_compare) {
+        w.begin_object();
+        w.key("blend");
+        w.boolean(v.blend);
+        w.key("jerk_limiter");
+        w.boolean(v.jerk_limiter);
+        w.key("boundaries");
+        w.u64(v.boundaries);
+        w.key("downstream_commands");
+        w.u64(v.downstream_commands);
+        w.key("nonfinite_commands");
+        w.u64(v.nonfinite_commands);
+        w.key("max_abs_delta_q");
+        w.num(v.max_abs_delta_q);
+        w.key("boundary_max_abs_delta_q");
+        w.num(v.boundary_max_abs_delta_q);
+        w.key("max_jerk");
+        w.num(v.max_jerk);
+        w.key("boundary_max_jerk");
+        w.num(v.boundary_max_jerk);
+        w.key("max_tracking_error");
+        w.num(v.max_tracking_error);
+        w.end_object();
+    }
+    w.end_array();
     w.end_object();
 }
 
@@ -1684,6 +2278,8 @@ void emit_live(JsonWriter& w, const LiveResult& l) {
     w.num(l.tick_jitter_mean_us);
     w.key("p99");
     w.num(l.tick_jitter_p99_us);
+    w.key("p999");
+    w.num(l.tick_jitter_p999_us);
     w.key("max");
     w.num(l.tick_jitter_max_us);
     w.end_object();
@@ -1717,6 +2313,40 @@ void emit_live(JsonWriter& w, const LiveResult& l) {
     w.u64(l.downstream_commands);
     w.key("nonfinite_commands");
     w.u64(l.nonfinite_commands);
+    w.key("ctrl_cpu");
+    w.i64(l.ctrl_cpu);
+    w.key("infer_cpu");
+    w.i64(l.infer_cpu);
+    w.key("pin_attempted");
+    w.boolean(l.pin_attempted);
+    w.key("pin_ok");
+    w.boolean(l.pin_ok);
+    w.key("mlock_requested");
+    w.boolean(l.mlock_requested);
+    w.key("mlock_ok");
+    w.boolean(l.mlock_ok);
+    w.key("jerk_limiter");
+    w.boolean(l.jerk_limiter);
+    w.key("ctrl_guard_allocations");
+    w.u64(l.ctrl_guard_allocations);
+    w.key("ctrl_guard_violations");
+    w.u64(l.ctrl_guard_violations);
+    w.key("trace_events");
+    w.u64(l.trace_events);
+    w.key("boundaries");
+    w.u64(l.boundaries);
+    w.key("boundary_window_ms");
+    w.num(l.boundary_window_ms);
+    w.key("max_abs_delta_q");
+    w.num(l.max_abs_delta_q);
+    w.key("boundary_max_abs_delta_q");
+    w.num(l.boundary_max_abs_delta_q);
+    w.key("max_jerk");
+    w.num(l.max_jerk);
+    w.key("boundary_max_jerk");
+    w.num(l.boundary_max_jerk);
+    w.key("max_tracking_error");
+    w.num(l.max_tracking_error);
     w.end_object();
 }
 

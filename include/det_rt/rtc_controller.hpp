@@ -148,6 +148,10 @@ public:
 
     std::size_t cursor() const noexcept { return cursor_; }
     std::uint64_t generation() const noexcept { return last_generation_; }
+    // 运行时覆盖块间余弦过渡拍数：0 = 关闭过渡（直接采用新块指令），与模板默认值独立。
+    // 只影响后续新接受的块；用于 timeline/live 的过渡开/关对比，默认行为不变。
+    void set_blend_ticks(std::size_t n) noexcept { blend_limit_ = n; }
+    std::size_t blend_ticks_default() const noexcept { return BlendTicks; }
     bool has_active() const noexcept { return has_active_; }
     const Stats& stats() const noexcept { return stats_; }
     std::uint64_t active_end_ns() const noexcept { return has_active_ ? active_end_ns_ : 0; }
@@ -266,15 +270,15 @@ private:
         const bool held = is_held(active_, now_ns);
 
         const float alpha =
-            blend_ticks_ < BlendTicks
+            blend_ticks_ < blend_limit_
                 ? 0.5F * (1.0F - std::cos(3.14159265358979F * static_cast<float>(blend_ticks_) /
-                                          static_cast<float>(BlendTicks)))
+                                          static_cast<float>(blend_limit_)))
                 : 1.0F;
         for (std::size_t j = 0; j < Dof; ++j) {
             out[j] = alpha * active_.q[step][j] + (1.0F - alpha) * blend_from_[j];
         }
         last_cmd_ = out;
-        if (blend_ticks_ < BlendTicks) ++blend_ticks_;
+        if (blend_ticks_ < blend_limit_) ++blend_ticks_;
         cursor_ = step;
 
         ++stats_.actual_returns;
@@ -304,6 +308,7 @@ private:
     std::array<float, Dof> blend_from_{};
     std::size_t cursor_{0};
     std::size_t blend_ticks_{0};
+    std::size_t blend_limit_{BlendTicks};
     std::size_t last_applied_step_{0};
     std::uint64_t last_applied_gen_{0};
     std::uint64_t last_generation_{0};

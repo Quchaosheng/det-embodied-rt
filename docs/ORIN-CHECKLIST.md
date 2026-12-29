@@ -13,7 +13,7 @@
 
 | 旧文（2026-12-11） | 现在（2026-12-14） | 说明 |
 |---|---|---|
-| §2 手写 `cmake -DDET_RT_ENABLE_CUDA=ON` 编 CUDA 分支 | 核心路径 `./build.sh`（**37 组 / 470 CHECK + 34 CHECK_NEAR**，`ctest` 1/1）；CUDA/TensorRT 适配器仍有 CMake 开关，但 ACT 运行时走 `build_act.sh` | CUDA Green Contexts 需 CUDA 12.4+（JetPack 6.0 是 12.2，编不过属预期），仍属未验证项 |
+| §2 手写 `cmake -DDET_RT_ENABLE_CUDA=ON` 编 CUDA 分支 | 核心路径 `./build.sh`（**38 组 / 488 CHECK + 36 CHECK_NEAR**，`ctest` 1/1）；CUDA/TensorRT 适配器仍有 CMake 开关，但 ACT 运行时走 `build_act.sh` | CUDA Green Contexts 需 CUDA 12.4+（JetPack 6.0 是 12.2，编不过属预期），仍属未验证项 |
 | §3「在 x86 工作站 `trtexec --fp16` 生成 `.engine`，拷到板子」 | **已纠正：engine 必须在板端/目标机现场构建**（TensorRT 版本 + GPU arch 绑定，跨机拷贝会反序列化失败） | 由 `board/02_prepare_model.sh` 在板端构建 fp32 parity engine + fp16 perf engine；缓存在 `board/out/engines/<host>/` |
 | §3「按 `examples/tensorrt_engine/README.md` 手改 `det_rt_demo` 换引擎」 | ACT 公开权重已接入：`build_act.sh`（ORT/TensorRT）+ `det_rt_act_runner`（`--parity/--benchmark/--timeline/--live`），由 `board/03_parity.sh`、`04_bench.sh` 调用 | 见 [`ACT-BACKEND.md`](ACT-BACKEND.md)；`examples/tensorrt_engine/` 仅保留作历史示例 |
 | §5 手工 `bpftool ... + make` 编 eBPF | `board/01_build.sh` 已跑 `make -C bpf`（编译不需 root；板端从本机 BTF 生成 `vmlinux.h`）；root 采集统一走 `sudo board/05_root_trace.sh` | 非 root 时 05 如实 SKIP；PMU/eBPF/ftrace 结果进 `BOARD-EVIDENCE.md` §6.1/§7 |
@@ -86,14 +86,14 @@ cmake --build build-orin -j"$(nproc)"
 改用 `-DDET_RT_ENABLE_CUDA=OFF` 继续跑后面所有步骤（SM 切片留到 Thor 或 x86 + 12.4）。
 
 ```bash
-ctest --test-dir build-orin -V          # 期望 37 组核心测试全过（ctest 1/1）
+ctest --test-dir build-orin -V          # 期望 38 组核心测试全过（ctest 1/1）
 ./build-orin/det_rt_demo                # 期望跑到 ESTOP_LATCHED
 ./build-orin/det_rt_timeline_demo       # 期望「时间契约自检通过」（确定性仿真）
 ./build-orin/det_rt_pipeline_demo       # 期望「决策链自检通过」
 ./build-orin/det_rt_bench               # 记录：arena 压缩率 / 稳态单拍（持续供给） / 换块平均 / 最大信息年龄
 ```
 
-> [更新] 核心测试现在是 **37 组 / 470 CHECK + 34 CHECK_NEAR**；`./build.sh` 已可直接编（clang 18 `-Werror`）；CMake+ctest 仍可用（1/1）。`det_rt_bench` 等第 4 步由 `board/04_bench.sh` 自动跑并汇总进 `BOARD-EVIDENCE.md` §5。CUDA/TensorRT 适配器的编译仍按上面 CMake 开关（未验证项，不阻塞 ACT runner 路径）。
+> [更新] 核心测试现在是 **38 组 / 488 CHECK + 36 CHECK_NEAR**；`./build.sh` 已可直接编（clang 18 `-Werror`）；CMake+ctest 仍可用（1/1）。`det_rt_bench` 等第 4 步由 `board/04_bench.sh` 自动跑并汇总进 `BOARD-EVIDENCE.md` §5。CUDA/TensorRT 适配器的编译仍按上面 CMake 开关（未验证项，不阻塞 ACT runner 路径）。
 
 ## 3. 接真引擎（2–4 小时，可跳）
 

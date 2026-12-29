@@ -6,7 +6,7 @@
 
 ## 0. 两条引擎路径与分层
 
-| 层 | 合成/兼容路径（保留，37 组回归） | ACT 路径（部署路径） |
+| 层 | 合成/兼容路径（保留，38 组回归） | ACT 路径（部署路径） |
 |---|---|---|
 | 接入层 | `ObsFrame{frame_id, capture_ns, camera_means[3]}` | `ActObs`：raw RGB 480×640 HWC uint8 + raw state[14] + capture_ns |
 | 引擎层 | `SyntheticEngine : IEngine` → `ActionChunkOut` 50×14 | `ActEngineBase` 归一化 → `IActEngine`（`OrtActEngine` / `TrtActEngine`）→ 反归一化 → `ActActionChunk` 100×14 |
@@ -14,7 +14,7 @@
 | 执行安全层 | `SafetySupervisor` + `JerkLimiter`（两路共用） | 同左 |
 | 资源层 | 静态 arena / KV 池 / 零分配门禁 / `engine_cache`（共用） | 同左 |
 
-- **合成路径**是 50Hz/50 步/20ms 步长的兼容例子，也是 37 组 / 470 CHECK 回归与 `det_rt_demo`/`det_rt_timeline_demo` 的载体；
+- **合成路径**是 50Hz/50 步/20ms 步长的兼容例子，也是 38 组 / 488 CHECK 回归与 `det_rt_demo`/`det_rt_timeline_demo` 的载体；
   它保留不动（不因接 ACT 而改 `engine.hpp`/`rtc_controller.hpp` 核心路径）。
 - **ACT 路径**是真实模型部署路径：100 步/块、20ms/步、覆盖 `0–2000ms`、默认 `hold_last_ns=0`；后端通过 `IActEngine` 抽象，
   换 ORT/TensorRT/未来模型只换来后端实现。ACT 实测见 [ACT-BACKEND.md](ACT-BACKEND.md)。
@@ -108,7 +108,7 @@ raw RGB 480×640 HWC uint8 + raw state[14] (+ capture_ns)
 ## 8. 板端数据流与边界
 
 - **板端流程**（详见交付包 `oss/board/BOARD-RUNBOOK.md` 与图 `diagrams/06-board-runflow.svg`）：
-  `00_preflight`（环境/GPU/TRT/权限/功耗）→ `01_build`（det 37 组 + ACT runner + RoboTrace）→
+  `00_preflight`（环境/GPU/TRT/权限/功耗）→ `01_build`（det 38 组 + ACT runner + RoboTrace）→
   `02_prepare_model`（ONNX sha256；TRT 现场建 fp32 parity + fp16 perf engine）→ `03_parity`（ORT 1e-3 / TRT fp32 1e-3 / fp16 5e-2 参考）→
   `04_bench`（det 核心 + ACT `--benchmark/--timeline/--live` + RoboTrace；Orin 采 tegrastats）→
   `05_root_trace`（root：PMU/eBPF/ftrace）→ `06_collect_evidence`（`BOARD-EVIDENCE.md` + `evidence.json` + RunManifest 口径 `run-meta.env`）。
