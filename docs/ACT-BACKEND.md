@@ -10,7 +10,7 @@
 > Ubuntu 24.04, g++ 13.3.0 / clang++ 18.1.3, ONNX Runtime C++ 1.32.0 CPU provider, **无 GPU**）。
 > **TensorRT 后端未在本机链接、未运行**，板上数字尚未采集；见 §8 编译验证状态与 §9 已知边界。
 > 核心 `det-embodied-rt` 的 50×14 合成路径（`include/det_rt/engine.hpp`）保持不动，默认
-> `./build.sh`（37 组 / 470 CHECK + 34 CHECK_NEAR）与默认 CMake 构建不受本功能影响。
+> `./build.sh`（38 组 / 488 CHECK + 36 CHECK_NEAR）与默认 CMake 构建不受本功能影响。
 
 ## 1. 交付物与职责
 
@@ -81,7 +81,7 @@
 | 引擎 | `SyntheticEngine`（`engine.hpp`，确定轨迹） | `OrtActEngine` / `TrtActEngine`（真实模型） |
 | chunk | 50×14，演示中 1ms/步 | **100×14，20ms/步，覆盖 2s，hold_last=0** |
 | 控制器 | `RtcController<14,50,8>` | `RtcController<14,100,8>`（同一模板） |
-| 用途 | 核心 demo/bench/timeline 回归（37 组） | ACT 真模型预检、parity、延迟、时间线、live |
+| 用途 | 核心 demo/bench/timeline 回归（38 组） | ACT 真模型预检、parity、延迟、时间线、live |
 
 两条路径共享同一套时间契约（`docs/ACTION-CONTRACT.md`、`include/det_rt/rtc_controller.hpp`），
 ACT 没有把核心 `kActionHorizon=50` 改掉，也没有静默截断 100 步；horizon 在类型层面分开。
@@ -94,6 +94,8 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
                   [--parity] [--benchmark [--iterations N] [--warmup W]]
                   [--timeline [--latency-ms X] [--chunks K]]
                   [--live [--seconds S]]
+                  [--live --ctrl-cpu ID --infer-cpu ID] [--mlock]
+                  [--jerk-limiter] [--export-trace <out.ndjson>]
                   [--json <path>] [--threads N] [--device N]
 ```
 
@@ -112,6 +114,14 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
 - `--timeline`：默认延迟 = 预热 2 次后 5 次真实 `infer()` 的均值；`--latency-ms X` 可指定；
   要求 `0 < latency < 2000ms`；默认 `--chunks 4`。
 - `--live`：默认 `--seconds 5`；真实时钟 1kHz 控制线程 + 后台推理线程持续供给。
+- `--ctrl-cpu ID` / `--infer-cpu ID`（仅 Linux，`pthread_setaffinity_np`）：控制线程/推理线程分别绑到
+  指定逻辑核；推理线程绑定失败直接报错退出 2，控制线程绑定失败终止。未指定则两者都不绑定（旧行为）。
+- `--mlock`（Linux）：尝试 `mlockall(MCL_CURRENT)`，失败打印 `WARN mlockall failed` 并继续（不中断）。
+- `--jerk-limiter`（timeline/live）：对每个 tick 的指令变化率按 `MotionLimits` 做 jerk 限幅。
+- `--export-trace <path>`（仅 `--live`，否则报错退出 2）：把推理线程 `obs_capture`/`infer_start`/
+  `infer_end`/`publish` 和控制线程 `servo_wake`/`rtc_tick`/`cmd_emit` 以 `CLOCK_MONOTONIC` 纳秒写
+  NDJSON（每行一个 JSON）；事件在内存中缓冲，运行结束后排序一次性写文件，不在控制热路径做 IO。
+  格式与真实 A/B 证据见 [REALTIME-EVIDENCE](REALTIME-EVIDENCE.md)。
 - `--threads N`：ORT intra-op 线程数（0 = ORT 默认；仅 ort）；`--device N`：TRT 设备号（默认 0）。
 - `--help`/`-h`：列出全部参数与示例，退出 0。
 - 退出码：`0` 成功；`1` parity 不通过；`2` 用法/IO/manifest/模型加载/运行错误。
@@ -119,7 +129,7 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
   - `PARITY case=<name> max_abs=<v> mean_abs=<v> cosine=<v>`（逐 case）+ 末行 `PARITY PASS` / `PARITY FAIL`
   - `BENCH backend=ort iterations=20 warmup=3 load_ms=... first_infer_ms=... forward_mean_ms=... min_ms=... mean_ms=... p50_ms=... p95_ms=... p99_ms=... max_ms=...`
   - `TIMELINE latency_ms=... source=measured|specified supply_period_ms=... chunk_span_ms=2000.000 servo_period_ms=1.000 chunks=4 ticks=... expected=... actual=... valid_ratio=... no_chunk=... not_ready=... expired=... chunks_received=... chunks_accepted=... steps_applied=... first_age_ms=... max_age_ms=... mean_age_ms=... held_ticks=... downstream=... nonfinite=... last_generation=... last_step=...`
-  - `LIVE backend=ort seconds=5.000 ticks=... expected=... actual=... valid_ratio=... fail_closed=... chunks_inferred=... chunks_published=... chunks_accepted=... infer_failures=... infer_p50_ms=... infer_p95_ms=... infer_p99_ms=... infer_mean_ms=... tick_jitter_mean_us=... tick_jitter_p99_us=... tick_jitter_max_us=... first_age_ms=... max_age_ms=... mean_age_ms=... held_ticks=... downstream=... nonfinite=...`
+  - `LIVE backend=ort seconds=5.000 ticks=... expected=... actual=... valid_ratio=... fail_closed=... chunks_inferred=... chunks_published=... chunks_accepted=... infer_failures=... infer_p50_ms=... infer_p95_ms=... infer_p99_ms=... infer_mean_ms=... tick_jitter_mean_us=... tick_jitter_p99_us=... tick_jitter_p999_us=... tick_jitter_max_us=... first_age_ms=... max_age_ms=... mean_age_ms=... held_ticks=... downstream=... nonfinite=... ctrl_cpu=... infer_cpu=... pin_attempted=... pin_ok=... mlock=... jerk_limiter=... ctrl_guard_alloc=... ctrl_guard_viol=... trace_events=... boundaries=... boundary_max_abs_delta_q=... boundary_max_jerk=...`
   - 首行：`ACT runner: backend=... artifact=... fixtures=... cases=... tolerance=... cosine_min=... load_ms=...`
   - 写 JSON 成功时末行：`JSON written: <path>`
 
@@ -205,7 +215,16 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
   "steps_applied": 384,
   "first_age_ms": 80.0, "max_age_ms": 1999.0, "mean_age_ms": 1039.5,
   "held_ticks": 0, "last_generation": 4, "last_step": 99,
-  "downstream_commands": 7680, "nonfinite_commands": 0
+  "downstream_commands": 7680, "nonfinite_commands": 0,
+  "jerk_limiter": false, "boundaries": 3, "boundary_window_ms": 8.0,
+  "max_abs_delta_q": 0.927719, "boundary_max_abs_delta_q": 0.927719,
+  "max_jerk": 1.85544e9, "boundary_max_jerk": 1.85544e9,
+  "max_tracking_error": 0.0,
+  "transition_compare": [
+    {"blend": true, "jerk_limiter": false, "boundaries": 3, "downstream_commands": 7680,
+     "nonfinite_commands": 0, "max_abs_delta_q": 0.177511, "boundary_max_abs_delta_q": 0.177511,
+     "max_jerk": 2.21655e8, "boundary_max_jerk": 3.53092e7, "max_tracking_error": 0.0}
+  ]
 }
 ```
 
@@ -222,6 +241,14 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
   （=actual）；`nonfinite_commands` 应为 0。
 - `latency_source`：`"measured"`（默认，预热 2 + 5 次真实推理均值）或 `"specified"`（`--latency-ms`）。
 
+- 指令过渡/限幅字段：`boundaries` = 块边界数（`chunks - 1`），`boundary_window_ms` = 边界前
+  `kBoundaryWindowTicks`（8 拍）窗口；`boundary_max_abs_delta_q` / `boundary_max_jerk` 只统计边界
+  窗口内的相邻指令差/加加速度，`max_abs_delta_q` / `max_jerk` 为整个 timeline 的最大值；
+  `max_tracking_error` = 限幅后指令与原始动作块的最大偏差（未开 `--jerk-limiter` 时为 0）。
+  timeline 顶层这组字段对应「块间余弦过渡开启 + 当前 `--jerk-limiter` 设置」；`transition_compare`
+  数组总是额外给出同一块序列上 4 种组合（`blend` × `jerk_limiter`）的完整对比，供 `--timeline`
+  一次跑出“开/关过渡”的实测数据。实测见 [REALTIME-EVIDENCE](REALTIME-EVIDENCE.md) §4。
+
 ### 4.4 `live`
 
 ```json
@@ -235,13 +262,26 @@ det_rt_act_runner --backend ort|trt (--model <onnx> | --engine <engine>) --fixtu
   "steps_applied": 342,
   "first_age_ms": 78.037, "max_age_ms": 137.039, "mean_age_ms": 82.710,
   "held_ticks": 0, "last_generation": 90,
-  "tick_jitter_us": {"mean": 144.120, "p99": 1462.972, "max": 3438.451},
+  "tick_jitter_us": {"mean": 144.120, "p99": 1462.972, "p999": 1462.972, "max": 3438.451},
   "tick_period_ms": {"min": 0.076, "mean": 1.0001, "max": 5.1},
   "infer_latency_ms": {"min": 46.3, "mean": 55.037, "p50": 53.783, "p95": 60.078, "p99": 77.896, "max": 77.896},
   "infer_samples": 91,
-  "downstream_commands": 4922, "nonfinite_commands": 0
+  "downstream_commands": 4922, "nonfinite_commands": 0,
+  "ctrl_cpu": 2, "infer_cpu": 3, "pin_attempted": true, "pin_ok": true,
+  "mlock_requested": true, "mlock_ok": true, "jerk_limiter": false,
+  "ctrl_guard_allocations": 0, "ctrl_guard_violations": 0, "trace_events": 0,
+  "boundaries": 0, "boundary_window_ms": 8.0,
+  "max_abs_delta_q": 0.0, "boundary_max_abs_delta_q": 0.0,
+  "max_jerk": 0.0, "boundary_max_jerk": 0.0, "max_tracking_error": 0.0
 }
 ```
+
+- `ctrl_cpu` / `infer_cpu`：`-1` 表示未绑定；`pin_attempted` / `pin_ok`：是否请求绑定与全部绑定是否成功；
+  `mlock_requested` / `mlock_ok`：是否请求与 `mlockall` 是否成功；`ctrl_guard_allocations` /
+  `ctrl_guard_violations`：控制线程在 `thread_local` `malloc_guard` 下的堆分配次数 / 违规次数
+  （正常应为 0；`reserve` 在 `lock()` 之前）；`trace_events`：`--export-trace` 写出的事件数
+  （未开时为 0）；`boundaries` / `boundary_window_ms` 与 `max_abs_delta_q` 等过渡字段在 live 与
+  timeline 共用（live 里统计所有已发布块边界，未开 `--jerk-limiter` 时 `max_tracking_error` 为 0）。
 
 - 结构：预热 1 次 `infer()`（不发布，移出 live 窗口）；控制线程按 `steady_clock` 绝对目标
   `start_ns + k*1ms` 用 `sleep_until` 定时，`tick(actual_now, 1ms, 0, out)`；推理线程在后台循环
@@ -368,7 +408,7 @@ infer P50/P95/P99 约 44–45ms、jitter P99 65–75µs、chunks 112–114。可
 
 ### 5.5 测试与构建回归
 
-- 核心 `./build.sh`：37 组 / 470 CHECK + 34 CHECK_NEAR，全绿（未改动 `tests/test_core.cpp` 与
+- 核心 `./build.sh`：38 组 / 488 CHECK + 36 CHECK_NEAR，全绿（未改动 `tests/test_core.cpp` 与
   `engine.hpp`/`rtc_controller.hpp` 核心路径）。
 - 默认 CMake + ctest：`cmake -S . -B build-cmake && cmake --build build-cmake -j && ctest --test-dir build-cmake`
   → 1/1 `det_rt_core` Passed；默认选项下不新增目标、不引入依赖。
@@ -524,7 +564,7 @@ trtexec --onnx=../act-baseline/export/act_aloha_fp32.onnx \
    后续前向 ~50ms；`benchmark` 的 warmup 用于把首帧开销移出统计。
 4. **horizon=100 与核心 50 分离**：`engine.hpp` 的 `kActionHorizon=50` 及 `SyntheticEngine` 保持不动；
    ACT 用 `RtcController<14,100,8>`、20ms 步长、100 步=2s；没有静默截断 100 步，也没有让核心 demo
-   改成 100。核心 37 组回归不依赖 ACT/ORT。
+   改成 100。核心 38 组回归不依赖 ACT/ORT。
 5. **时间契约**：`start_ns` 必须填观测采集时刻（`ActObs.capture_ns`），不是推理开始；`infer_start_ns`
    仅诊断。晚到按实际应用时刻选步（80ms → 第 4 步），旧块到期即 fail-closed，末项默认不保持
    （`hold_last_ns=0`）。`--timeline` 用虚拟时间验证供给节拍；`--live` 用真实时钟验证 1kHz 控制线程，
@@ -560,6 +600,8 @@ trtexec --onnx=../act-baseline/export/act_aloha_fp32.onnx \
   bench/timeline/live → 证据采集（本 runner 的 CLI/JSON 被其调用）。
 - `docs/ARCHITECTURE.md`、仓内 `docs/diagrams/` 与 `../../docs/diagrams/`：架构图（含 ACT pipeline /
   det architecture / time contract / board runflow）。
+- `docs/REALTIME-EVIDENCE.md`：1 kHz 零堆分配、CPU 绑核/抢占 A/B、块间过渡/jerk、真实 trace 与
+  pipe/SHM 传输实测（2026-12-29，原始输出在 `docs/evidence/`）。
 
 ## 11. 常驻推理桥与仿真接入（2026-12-17）
 

@@ -5,27 +5,30 @@
 #include <cstdlib>
 #include <new>
 
+// 每线程独立计数：lock()/unlock()/violations()/allocations()/reset() 只影响当前线程。
+// 这样推理线程（ORT 内部分配线程池、Ort::Value 等）的堆分配不会污染 1kHz 控制线程的
+// 零分配证明；多线程下各自验证，互不干扰。
 namespace {
-std::atomic<bool> g_locked{false};
-std::atomic<std::uint64_t> g_violations{0};
-std::atomic<std::uint64_t> g_allocations{0};
+thread_local bool t_locked = false;
+thread_local std::uint64_t t_violations = 0;
+thread_local std::uint64_t t_allocations = 0;
 
 inline void note_allocation() noexcept {
-    g_allocations.fetch_add(1, std::memory_order_relaxed);
-    if (g_locked.load(std::memory_order_acquire)) g_violations.fetch_add(1, std::memory_order_relaxed);
+    ++t_allocations;
+    if (t_locked) ++t_violations;
 }
 }  // namespace
 
 namespace det_rt::malloc_guard {
 
-void lock() noexcept { g_locked.store(true, std::memory_order_release); }
-void unlock() noexcept { g_locked.store(false, std::memory_order_release); }
-bool locked() noexcept { return g_locked.load(std::memory_order_acquire); }
-std::uint64_t violations() noexcept { return g_violations.load(std::memory_order_relaxed); }
-std::uint64_t allocations() noexcept { return g_allocations.load(std::memory_order_relaxed); }
+void lock() noexcept { t_locked = true; }
+void unlock() noexcept { t_locked = false; }
+bool locked() noexcept { return t_locked; }
+std::uint64_t violations() noexcept { return t_violations; }
+std::uint64_t allocations() noexcept { return t_allocations; }
 void reset() noexcept {
-    g_violations.store(0, std::memory_order_relaxed);
-    g_allocations.store(0, std::memory_order_relaxed);
+    t_violations = 0;
+    t_allocations = 0;
 }
 
 }  // namespace det_rt::malloc_guard

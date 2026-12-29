@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -288,6 +289,38 @@ void test_rtc_controller() {
     CHECK_NEAR(stale[0], -7.0F, 0.0);
     CHECK(rtc.stats().chunks_rejected_late == 0);
     CHECK(rtc.stats().ticks_expired == 1);
+
+    // set_blend_ticks(0)：关闭块间余弦过渡，新块首拍直接采用新块指令（跳变不被摊开）。
+    Rtc direct;
+    direct.set_blend_ticks(0);
+    Rtc::Chunk d1{};
+    d1.generation = 1;
+    d1.step_period_ns = kPeriodNs;
+    d1.ready_ns = 0;
+    d1.steps = 50;
+    for (auto& row : d1.q) row.fill(1.0F);
+    direct.publish(d1);
+    CHECK(direct.tick(0, kPeriodNs, 0, out));
+    CHECK_NEAR(out[0], 1.0, 1e-6);
+    Rtc::Chunk d2{};
+    d2.generation = 2;
+    d2.start_ns = 50 * kPeriodNs;
+    d2.step_period_ns = kPeriodNs;
+    d2.infer_start_ns = 0;
+    d2.ready_ns = 50 * kPeriodNs;
+    d2.steps = 50;
+    for (auto& row : d2.q) row.fill(9.0F);
+    direct.publish(d2);
+    CHECK(direct.tick(50 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK_NEAR(out[0], 9.0, 1e-6);  // 无混合：直接跳到第二代指令
+
+    // 对照：默认 BlendTicks=8 时同一块边界首拍仍在混合中（不等于 9）。
+    Rtc blended;
+    blended.publish(d1);
+    CHECK(blended.tick(0, kPeriodNs, 0, out));
+    blended.publish(d2);
+    CHECK(blended.tick(50 * kPeriodNs, kPeriodNs, 0, out));
+    CHECK(out[0] < 9.0F);
 }
 
 // MD §04 的 50Hz 例子：策略 50Hz（步长 20ms）、50 步/块（覆盖 1s）、伺服 1ms、
@@ -1685,6 +1718,63 @@ void test_zero_alloc_steady_state() {
     CHECK(det_rt::malloc_guard::violations() == 0);
 }
 
+// thread_local malloc_guard：每个线程独立计数与锁状态。
+// 控制线程锁住 guard 时，推理线程的分配不得被计为控制线程违规；本线程锁内分配必须被捕获。
+void test_malloc_guard_thread_isolation() {
+    std::atomic<std::uint64_t> worker_allocs{0};
+    std::atomic<std::uint64_t> worker_viols{0};
+    std::thread worker([&]() {
+        det_rt::malloc_guard::reset();
+        det_rt::malloc_guard::lock();
+        int* volatile p = new int(7);  // volatile 防止编译器把 malloc/free 配对消除
+        delete p;
+        worker_allocs.store(det_rt::malloc_guard::allocations());
+        worker_viols.store(det_rt::malloc_guard::violations());
+        det_rt::malloc_guard::unlock();
+    });
+    det_rt::malloc_guard::reset();  // 清掉主线程创建 std::thread 自身的那次分配
+    worker.join();
+    CHECK(worker_allocs.load() == 1);
+    CHECK(worker_viols.load() == 1);
+    CHECK(det_rt::malloc_guard::allocations() == 0);  // 工作线程的计数不泄漏到主线程
+    CHECK(det_rt::malloc_guard::violations() == 0);
+    CHECK(!det_rt::malloc_guard::locked());
+
+    // 主线程 lock 期间另一线程分配：不进入主线程计数，也不产生违规。
+    std::atomic<int> phase{0};
+    std::atomic<bool> done{false};
+    std::thread other([&]() {
+        while (phase.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+        std::vector<int> v(256, 1);
+        done.store(!v.empty(), std::memory_order_release);
+    });
+    det_rt::malloc_guard::reset();
+    det_rt::malloc_guard::lock();
+    phase.store(1, std::memory_order_release);
+    while (!done.load(std::memory_order_acquire)) std::this_thread::yield();
+    CHECK(det_rt::malloc_guard::allocations() == 0);
+    CHECK(det_rt::malloc_guard::violations() == 0);
+
+    // 本线程在 guard 内分配必须被记为 violation。
+    int* volatile p = new int(3);
+    CHECK(p != nullptr);
+    delete p;
+    CHECK(det_rt::malloc_guard::violations() == 1);
+    det_rt::malloc_guard::unlock();
+    other.join();
+    CHECK(!det_rt::malloc_guard::locked());
+
+    // ScopedThreadGuard RAII 自动 lock/unlock。
+    det_rt::malloc_guard::reset();
+    {
+        det_rt::malloc_guard::ScopedThreadGuard guard;
+        CHECK(det_rt::malloc_guard::locked());
+    }
+    CHECK(!det_rt::malloc_guard::locked());
+    CHECK(det_rt::malloc_guard::allocations() == 0);
+    det_rt::malloc_guard::reset();
+}
+
 #define RUN(fn)                          \
     do {                                 \
         const int before = g_failures;   \
@@ -1734,6 +1824,7 @@ int main() {
     RUN(test_safety_fsm);
     RUN(test_histogram);
     RUN(test_zero_alloc_steady_state);
+    RUN(test_malloc_guard_thread_isolation);
 
     if (g_failures != 0) {
         std::printf("\n%d CHECK(s) FAILED\n", g_failures);

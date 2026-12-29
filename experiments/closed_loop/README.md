@@ -81,11 +81,32 @@ dof=14, infer_ms）+ `status==0` 时 100×14 little-endian float32（反归一�
 半包响应也受同一期限约束；超时/进程退出会终止并回收 bridge，下一拍重新拉起，本拍 fail-closed。
 `inference_error_count` / `inference_errors` 记录实时路径的错误事件。
 
+### 可选传输：POSIX 共享内存（`--transport shm`，2026-12-29）
+
+`det_rt_act_bridge --transport shm --shm-name /<name> [--shm-eventfd <fd>]` 用 `/dev/shm/<name>`
+上的双槽共享内存替代 stdin/stdout（默认仍是 `--transport pipe`，既有协议不变）。`RuntimeWorker`
+传 `shm_name="/<name>"` 即自动走 SHM（`enable_shm_eventfd=True` 时用 eventfd 唤醒，否则 50 µs 轮询）：
+请求槽内带请求头 + RGB + state，响应槽内带状态 + 100×14 动作；C++ bridge 把请求槽里的 RGB 指针
+直接交给预处理，不在桥内再拷贝一次；Python 端仍需把 RGB 拷贝进 SHM 槽位一次。同一时刻只有一个
+在途请求（请求/响应序号单调递增）。bridge 退出时 unlink 自己的 SHM 对象；启动时发现同名残留对象
+fail-closed（不抢占），防止误连旧实例。
+
+```bash
+python3 test_bridge_shm.py        # 16 checks：pipe/SHM 动作逐位一致、轮询/eventfd、8 帧序号轮转、清理与参数
+python3 bench_bridge_transport.py --frames 300   # pipe vs SHM 往返延迟（mock backend，只测 IPC）
+```
+
+2026-12-29 本机 i9-13980HX 实测（mock backend，300 帧，p50/p99）：pipe 1.444/2.140 ms、
+SHM+eventfd 1.023/1.963 ms、SHM+50µs 轮询 0.949/1.923 ms；p50 约降 29%，p99 差别不大且受单次
+运行波动影响。该基准包含 Python 侧编码/解码，不是模型推理吞吐，也不代表真实 ONNX 端到端延迟；
+完整数据见 `docs/REALTIME-EVIDENCE.md` §6。SHM 目前只在 mock backend 路径下验证，真实 ONNX 下的
+SHM 数值一致性未在本机跑过（缺 `../act-baseline` ONNX 时 `test_runtime_bridge.py` 打印 SKIP）。
+
 ## 回归测试
 
 ```bash
 python3 test_action_handoff.py            # 纯标准库，无需模型/venv；46 checks（含 smoke 提前成功判定、异步预取）
-python3 test_runtime_worker_timeout.py    # 需 numpy；12 checks（静默桥绝对期限、send 阻塞写、半包响应、abort/重启、慢但及时）
+python3 test_runtime_worker_timeout.py    # 需 numpy；13 checks（静默桥绝对期限、send 阻塞写、半包响应、abort/重启、慢但及时）
 python3 test_runtime_bridge.py            # 需 numpy + build-act-ort/det_rt_act_bridge + ONNX；缺任一打印 SKIP
 ```
 

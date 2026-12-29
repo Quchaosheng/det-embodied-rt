@@ -1,7 +1,7 @@
 # Mac 上能做什么、不能做什么
 
 > **当前状态（2026-12-14，Linux 已复跑）**：仓库现在在 Ubuntu 24.04 x86_64 + clang 18 上验证：
-> `./build.sh` 通过 **37 组 / 470 条 `CHECK`（另有 34 条 `CHECK_NEAR`，共 504 个断言点）**；
+> `./build.sh` 通过 **38 组 / 488 条 `CHECK`（另有 36 条 `CHECK_NEAR`，共 504 个断言点）**；
 > `det_rt_demo`、`det_rt_pipeline_demo`、`det_rt_timeline_demo`、`det_rt_bench` 可跑；
 > `tools/build_guard.sh` 的 `LD_PRELOAD` 拦截在 Linux 自测通过（`SELFTEST PASS`）。
 > 下面关于 Mac 的表格是历史记录；当前机器是 Linux，仍缺 NVIDIA 驱动、CUDA/TRT 与 Orin 板。
@@ -12,7 +12,7 @@
 
 | 事情 | 状态 | 证据 |
 |---|---|---|
-| C++20 编译 + 全部测试 | ✅ | `./build.sh`：37 组 / 470 条 `CHECK`（+34 条 `CHECK_NEAR`）；Linux 已复跑 |
+| C++20 编译 + 全部测试 | ✅ | `./build.sh`：38 组 / 488 条 `CHECK`（+36 条 `CHECK_NEAR`）；Linux 已复跑 |
 | 端到端 demo（30Hz 引擎 → 1kHz 控制环 → ESTOP） | ✅ | `./build/det_rt_demo` 3 秒跑完 |
 | 时间契约两条时间线（确定性仿真） | ✅ | `./build/det_rt_timeline_demo`；`test_continuous_vs_outage_timeline` |
 | 静态显存规划、三缓冲、Jerk 限幅、四态看门狗 | ✅ | 都是纯算法/并发，不需要硬件 |
